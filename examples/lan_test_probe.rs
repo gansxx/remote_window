@@ -153,22 +153,29 @@ fn main() -> anyhow::Result<()> {
         phase_50.rtt_ms,
     );
 
-    // Test 5: Remote mouse input injection
+    // Test 5: Remote mouse absolute + relative input injection
     client.send_input(InputEvent::MouseMove { x: 0.35, y: 0.35 });
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(150));
+    client.send_input(InputEvent::MouseMoveRel { dx: 18, dy: -10 });
+    std::thread::sleep(Duration::from_millis(150));
     client.send_input(InputEvent::MouseMove { x: 0.65, y: 0.65 });
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(200));
     client.send_input(InputEvent::ReleaseAllKeys);
     std::thread::sleep(Duration::from_millis(150));
     let final_stats = client.stats();
     client.disconnect();
-    println!("Test 5 (Mouse Injection): sent (0.35,0.35) -> (0.65,0.65) + ReleaseAllKeys");
+    println!("Test 5 (Mouse Injection): sent abs + rel (18,-10) + ReleaseAllKeys");
     println!(
-        "Link & Audio Summary: link='{}' ({} -> {}), loss={:.2}%, rx={}B, tx={}B, audio_frames={}, audio_kbps={:.1}, audio_peak_rms={:.1}",
+        "Link & Audio Summary: proto='{}' link='{}' ({} -> {}), loss={:.2}%, q={}, fec=1/{}, fec_rec={}, dirty_frames={}, rx={}B, tx={}B, audio_frames={}, audio_kbps={:.1}, audio_peak_rms={:.1}",
+        final_stats.protocol_label,
         final_stats.link_info.mode_label,
         final_stats.link_info.local_addr,
         final_stats.link_info.peer_addr,
         final_stats.loss_rate_pct,
+        final_stats.effective_quality,
+        final_stats.fec_group_size,
+        final_stats.fec_recovered_shards,
+        final_stats.dirty_rect_frames,
         final_stats.total_rx_bytes,
         final_stats.total_tx_bytes,
         final_stats.audio_frames_received,
@@ -182,10 +189,17 @@ fn main() -> anyhow::Result<()> {
   "wrong_password_rejected": {wrong_rejected},
   "wrong_password_reason": {},
   "host_name": {},
+  "protocol_label": {},
   "link_mode": {},
   "local_addr": {},
   "peer_addr": {},
   "loss_rate_pct": {:.2},
+  "effective_quality": {},
+  "fec_group_size": {},
+  "fec_recovered_shards": {},
+  "dirty_rect_frames": {},
+  "total_rx_bytes": {},
+  "total_tx_bytes": {},
   "audio_frames_received": {},
   "audio_kbps": {:.2},
   "audio_peak_rms": {:.2},
@@ -226,10 +240,17 @@ fn main() -> anyhow::Result<()> {
 "#,
         json_opt_str(wrong_reason.as_deref()),
         json_str(&phase_100.host_name),
+        json_str(&final_stats.protocol_label),
         json_str(&final_stats.link_info.mode_label),
         json_str(&final_stats.link_info.local_addr),
         json_str(&final_stats.link_info.peer_addr),
         final_stats.loss_rate_pct,
+        final_stats.effective_quality,
+        final_stats.fec_group_size,
+        final_stats.fec_recovered_shards,
+        final_stats.dirty_rect_frames,
+        final_stats.total_rx_bytes,
+        final_stats.total_tx_bytes,
         final_stats.audio_frames_received,
         final_stats.audio_kbps,
         final_stats.audio_peak_rms,

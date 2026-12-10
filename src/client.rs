@@ -468,11 +468,22 @@ async fn authenticate_udp(
 
     let mut buf = [0u8; 2048];
     let hs_deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_conn_reset = false;
     let (session_id, challenge_nonce) = loop {
         if Instant::now() >= hs_deadline {
+            if saw_conn_reset {
+                anyhow::bail!("目标 UDP 端口无响应（请确认被控端已更新至 UDP v4 版本并放行 UDP 33990 端口）");
+            }
             anyhow::bail!("UDP 握手超时，被控端无响应");
         }
-        socket.send(&hello).await?;
+        if let Err(err) = socket.send(&hello).await {
+            if err.kind() == std::io::ErrorKind::ConnectionReset {
+                saw_conn_reset = true;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            return Err(err.into());
+        }
         tx_bytes += hello.len() as u64;
 
         match tokio::time::timeout(Duration::from_millis(350), socket.recv(&mut buf)).await {
@@ -509,6 +520,11 @@ async fn authenticate_udp(
                 }
             }
             Ok(Err(err)) => {
+                if err.kind() == std::io::ErrorKind::ConnectionReset {
+                    saw_conn_reset = true;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
                 anyhow::bail!("UDP 网络错误: {err}");
             }
             Err(_) => continue,
@@ -565,6 +581,10 @@ async fn authenticate_udp(
                 }
             }
             Ok(Err(err)) => {
+                if err.kind() == std::io::ErrorKind::ConnectionReset {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
                 anyhow::bail!("UDP 网络错误: {err}");
             }
             Err(_) => continue,

@@ -727,7 +727,14 @@ pub fn split_video_shards_with_fec(
         frame_bytes.chunks(chunk_cap).collect()
     };
     let data_shards = data_chunks.len() as u16;
-    let group_sz = fec_group_size as usize;
+    let group_sz = if fec_group_size >= 2 {
+        (fec_group_size as usize)
+            .max(data_chunks.len().div_ceil(u8::MAX as usize))
+            .min(u8::MAX as usize)
+    } else {
+        0
+    };
+    let effective_group_u8 = group_sz as u8;
 
     let parity_shards: u8 = if group_sz >= 2 && !data_chunks.is_empty() {
         data_chunks.len().div_ceil(group_sz).min(u8::MAX as usize) as u8
@@ -741,7 +748,7 @@ pub fn split_video_shards_with_fec(
             idx as u16,
             data_shards,
             parity_shards,
-            fec_group_size,
+            effective_group_u8,
             chunk.to_vec(),
         ));
     }
@@ -767,7 +774,7 @@ pub fn split_video_shards_with_fec(
                 data_shards + (g as u16),
                 data_shards,
                 parity_shards,
-                fec_group_size,
+                effective_group_u8,
                 parity,
             ));
         }

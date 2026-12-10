@@ -746,13 +746,11 @@ async fn run_udp_session(
                         break;
                     }
                     let maybe = frame_rx.borrow_and_update().clone();
-                    let Some((frame_seq, shards)) = maybe else {
+                    let Some((_frame_seq, shards)) = maybe else {
                         continue;
                     };
-                    let mut aborted_for_newer = false;
                     for (idx, shard) in shards.iter().enumerate() {
                         if writer_stop.load(Ordering::Relaxed) {
-                            aborted_for_newer = true;
                             break;
                         }
                         // Preempt immediately for P1 control/ack/pong or P2 audio packets
@@ -762,29 +760,12 @@ async fn run_udp_session(
                         while let Ok(aud) = audio_rx.try_recv() {
                             send_pkt(&aud).await;
                         }
-                        // Frame abandonment on sender side if a newer frame was already encoded!
-                        if frame_rx.has_changed().unwrap_or(false) {
-                            let newer = frame_rx
-                                .borrow()
-                                .as_ref()
-                                .is_some_and(|(s, _)| *s > frame_seq);
-                            if newer {
-                                aborted_for_newer = true;
-                                break;
-                            }
-                        }
                         send_pkt(shard).await;
-                        // Gentle micro-pacing every 4 shards to smooth microbursts over Wi-Fi / Relay
-                        if (idx + 1) % 4 == 0 && idx + 1 < shards.len() {
-                            tokio::select! {
-                                biased;
-                                Some(ctrl) = ctrl_rx.recv() => send_pkt(&ctrl).await,
-                                Some(aud) = audio_rx.recv() => send_pkt(&aud).await,
-                                _ = tokio::time::sleep(Duration::from_micros(250)) => {}
-                            }
+                        // Yield periodically without sleeping on Windows 15.6ms timer ticks
+                        if (idx + 1) % 16 == 0 && idx + 1 < shards.len() {
+                            tokio::task::yield_now().await;
                         }
                     }
-                    let _ = aborted_for_newer;
                 }
             }
         }
