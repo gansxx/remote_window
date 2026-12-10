@@ -41,6 +41,7 @@ function maxTagSemver() {
 }
 
 const cargoPath = path.resolve("Cargo.toml");
+const cargoLockPath = path.resolve("Cargo.lock");
 const gradlePath = path.resolve("android/app/build.gradle.kts");
 
 const cargoText = fs.readFileSync(cargoPath, "utf8");
@@ -76,6 +77,15 @@ const versionCode = Math.max(currentCode + (forcedVersion ? 0 : 1), computedCode
 if (apply) {
   const newCargo = cargoText.replace(/^version\s*=\s*"[^"]+"/m, `version = "${version}"`);
   fs.writeFileSync(cargoPath, newCargo, "utf8");
+
+  if (fs.existsSync(cargoLockPath)) {
+    const cargoLockText = fs.readFileSync(cargoLockPath, "utf8");
+    const newCargoLock = cargoLockText.replace(
+      /(\[\[package\]\]\r?\nname = "remote_window"\r?\nversion = )"[^"]+"/,
+      `$1"${version}"`
+    );
+    fs.writeFileSync(cargoLockPath, newCargoLock, "utf8");
+  }
 
   let newGradle = gradleText.replace(/versionName\s*=\s*"[^"]+"/, `versionName = "${version}"`);
   newGradle = newGradle.replace(/versionCode\s*=\s*\d+/, `versionCode = ${versionCode}`);
