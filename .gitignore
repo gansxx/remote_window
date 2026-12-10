@@ -1,0 +1,22 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Reports & temporary local test outputs
+/reports/
+
+# Android Gradle & local SDK config
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.apk
+*.aab
+
+# Secrets & keystores (never commit)
+*.keystore
+*.jks
+*.env
+
+# Local agent hooks / scratch
+/.agents/
