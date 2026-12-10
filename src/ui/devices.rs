@@ -4,7 +4,7 @@ use crate::transport::direct::discover_local_ipv4s;
 use crate::ui::theme::{card_frame, status_pill, ACCENT_BLUE, ACCENT_EMERALD, TEXT_MUTED};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub enum ProbeStatus {
@@ -318,15 +318,14 @@ pub fn probe_all_devices(
         let map = Arc::clone(statuses);
         let ctx_c = ctx.clone();
         rt.spawn(async move {
-            let start = Instant::now();
-            let res = tokio::time::timeout(
-                Duration::from_millis(1500),
-                tokio::net::TcpStream::connect(&addr),
+            let status = match crate::transport::udp::probe_udp_host(
+                &addr,
+                Duration::from_millis(1200),
             )
-            .await;
-            let status = match res {
-                Ok(Ok(_stream)) => ProbeStatus::Online(start.elapsed().as_millis() as u64),
-                _ => ProbeStatus::Offline,
+            .await
+            {
+                Some(ms) => ProbeStatus::Online(ms),
+                None => ProbeStatus::Offline,
             };
             map.lock().unwrap().insert(addr, status);
             ctx_c.request_repaint();

@@ -482,7 +482,7 @@ fn render_client_card(ui: &mut egui::Ui, state: &mut HomeState) -> HomeAction {
                             state.client_error = Some("请输入目标 IP:端口".into());
                             return;
                         }
-                        Endpoint::DirectTcp { addr }
+                        Endpoint::DirectUdp { addr }
                     }
                     TransportMode::RelayReserved => Endpoint::Relay {
                         server_addr: state.client_relay_server.trim().to_string(),
@@ -511,7 +511,7 @@ fn render_client_card(ui: &mut egui::Ui, state: &mut HomeState) -> HomeAction {
             ui.separator();
             ui.label(
                 egui::RichText::new(
-                    "使用提示：\n• 同机环回测试：先在左侧“开启本机共享”，复制密码到右侧并连接 127.0.0.1:33990，建议在工具栏关闭“远程控制开关”以免鼠标环回冲突。\n• 跨机局域网：确认 Windows 防火墙允许本程序入站 TCP 端口。",
+                    "使用提示：\n• 同机环回测试：先在左侧“开启本机共享”，复制密码到右侧并连接 127.0.0.1:33990，建议在工具栏关闭“控屏”开关以免鼠标环回冲突。\n• 跨机局域网：确认 Windows 防火墙允许本程序入站 UDP 端口（默认 33990）。",
                 )
                 .small()
                 .weak(),

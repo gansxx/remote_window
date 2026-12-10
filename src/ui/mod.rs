@@ -248,7 +248,7 @@ impl eframe::App for RemoteDesktopApp {
                 } = action
                 {
                     let addr_label = match &endpoint {
-                        Endpoint::DirectTcp { addr } => addr.clone(),
+                        Endpoint::DirectUdp { addr } => addr.clone(),
                         Endpoint::Relay {
                             server_addr,
                             room_id,
@@ -295,7 +295,7 @@ impl eframe::App for RemoteDesktopApp {
                             .to_stream_config(self.settings.audio_enabled);
                         self.start_client_session(
                             ctx,
-                            Endpoint::DirectTcp { addr: addr.clone() },
+                            Endpoint::DirectUdp { addr: addr.clone() },
                             addr,
                             password.unwrap_or_default(),
                             trust_token,

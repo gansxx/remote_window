@@ -37,7 +37,7 @@ impl TransportConnector for RelayConnector {
                     room_id,
                     ..
                 } => (server_addr, room_id),
-                Endpoint::DirectTcp { .. } => (cfg.server_addr, cfg.room_id),
+                Endpoint::DirectUdp { .. } => (cfg.server_addr, cfg.room_id),
             };
             if server_addr.trim().is_empty() || room_id.trim().is_empty() {
                 return Err(TransportError::InvalidEndpoint(

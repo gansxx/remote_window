@@ -50,7 +50,7 @@ fn main() -> anyhow::Result<()> {
         audio_enabled: true,
     };
     let client = ClientHandle::connect_with_options(
-        Endpoint::DirectTcp { addr: addr.clone() },
+        Endpoint::DirectUdp { addr: addr.clone() },
         password,
         cfg_100,
         false,
@@ -267,7 +267,7 @@ fn main() -> anyhow::Result<()> {
 
 fn test_wrong_password(addr: &str, rt: &tokio::runtime::Handle) -> (bool, Option<String>) {
     let client = ClientHandle::connect(
-        Endpoint::DirectTcp {
+        Endpoint::DirectUdp {
             addr: addr.to_string(),
         },
         "wrong-password-test".to_string(),
@@ -341,7 +341,7 @@ fn collect_phase(
 
     let frame = latest.ok_or_else(|| anyhow::anyhow!("no decoded video frame received in phase"))?;
     let stats = client.stats();
-    let png_bytes = save_color_image_png(&frame.image, png_path)?;
+    let png_bytes = save_color_image_png(&frame, png_path)?;
 
     Ok(PhaseMetrics {
         host_name: stats.host_name,
@@ -349,8 +349,8 @@ fn collect_phase(
         last_seq,
         capture_width: frame.capture_width,
         capture_height: frame.capture_height,
-        encoded_width: frame.image.width() as u32,
-        encoded_height: frame.image.height() as u32,
+        encoded_width: frame.width,
+        encoded_height: frame.height,
         fps: stats.fps,
         kbps: stats.kbps,
         rtt_ms: stats.rtt_ms,
@@ -358,12 +358,12 @@ fn collect_phase(
     })
 }
 
-fn save_color_image_png(image: &egui::ColorImage, path: &Path) -> anyhow::Result<u64> {
-    let w = image.width() as u32;
-    let h = image.height() as u32;
-    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in &image.pixels {
-        rgba.extend_from_slice(&px.to_array());
+fn save_color_image_png(frame: &remote_window::client::DecodedFrame, path: &Path) -> anyhow::Result<u64> {
+    let w = frame.width as u32;
+    let h = frame.height as u32;
+    let mut rgba = frame.bgra.clone();
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
     }
     let file = File::create(path)?;
     let writer = BufWriter::new(file);

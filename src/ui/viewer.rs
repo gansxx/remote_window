@@ -1,8 +1,8 @@
 use crate::client::{ClientHandle, ClientState};
-use crate::input::{egui_key_to_vk, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT};
+use crate::input::{egui_key_to_vk, FallbackCursorLock, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT};
 use crate::protocol::{InputEvent, MouseBtn, StreamConfig};
 use crate::session_log::format_bytes;
-use crate::ui::theme::{ACCENT_AMBER, ACCENT_BLUE, ACCENT_EMERALD, ACCENT_RED, BG_CARD};
+use crate::ui::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_RED, BG_CARD};
 use std::time::{Duration, Instant};
 
 pub struct ViewerState {
@@ -12,7 +12,9 @@ pub struct ViewerState {
     pub fit_to_window: bool,
     pub control_enabled: bool,
     pub is_fullscreen: bool,
-    pub fullscreen_toolbar_pinned: bool,
+    pub relative_mouse_mode: bool,
+    pub fullscreen_bar_visible: bool,
+    pub cursor_lock: FallbackCursorLock,
     pub prev_modifiers: egui::Modifiers,
     pub was_focused: bool,
     pub last_mouse_move_sent: Instant,
@@ -27,7 +29,9 @@ impl ViewerState {
             fit_to_window: true,
             control_enabled: true,
             is_fullscreen: false,
-            fullscreen_toolbar_pinned: false,
+            relative_mouse_mode: true,
+            fullscreen_bar_visible: false,
+            cursor_lock: FallbackCursorLock::default(),
             prev_modifiers: egui::Modifiers::NONE,
             was_focused: true,
             last_mouse_move_sent: Instant::now() - Duration::from_secs(1),
@@ -50,6 +54,7 @@ pub fn render_viewer(
     let stats = client.stats();
 
     if let ClientState::Disconnected(reason) = state {
+        viewer.cursor_lock.set_locked(false);
         if viewer.is_fullscreen {
             viewer.is_fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -57,21 +62,44 @@ pub fn render_viewer(
         return ViewerAction::Disconnect(reason);
     }
 
-    // F11 toggles fullscreen cleanly from local keyboard.
-    if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+    // F11 toggles fullscreen; Ctrl+Alt+Shift+M toggles fullscreen toolbar; Ctrl+Alt+Shift+Z toggles relative mouse lock
+    let (f11_pressed, hotkey_menu, hotkey_mouse) = ctx.input(|i| {
+        let cas = i.modifiers.ctrl && i.modifiers.alt && i.modifiers.shift;
+        (
+            i.key_pressed(egui::Key::F11),
+            cas && i.key_pressed(egui::Key::M),
+            cas && i.key_pressed(egui::Key::Z),
+        )
+    });
+
+    if f11_pressed {
         viewer.is_fullscreen = !viewer.is_fullscreen;
+        viewer.fullscreen_bar_visible = false;
+        if !viewer.is_fullscreen {
+            viewer.cursor_lock.set_locked(false);
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(viewer.is_fullscreen));
+    }
+    if viewer.is_fullscreen && hotkey_menu {
+        viewer.fullscreen_bar_visible = !viewer.fullscreen_bar_visible;
+    }
+    if hotkey_mouse {
+        viewer.relative_mouse_mode = !viewer.relative_mouse_mode;
+        if !viewer.relative_mouse_mode {
+            viewer.cursor_lock.set_locked(false);
+        }
     }
 
     // Upload newest decoded frame into GPU texture when available.
     if let Some(frame) = client.latest_frame_if_newer(viewer.last_frame_seq) {
         viewer.last_frame_seq = frame.seq;
+        let color_img = frame.to_egui_color_image();
         match &mut viewer.texture {
-            Some(tex) => tex.set(frame.image, egui::TextureOptions::LINEAR),
+            Some(tex) => tex.set(color_img, egui::TextureOptions::LINEAR),
             None => {
                 viewer.texture = Some(ctx.load_texture(
                     "remote_screen",
-                    frame.image,
+                    color_img,
                     egui::TextureOptions::LINEAR,
                 ));
             }
@@ -81,13 +109,15 @@ pub fn render_viewer(
     let mut disconnect_clicked = false;
     let mut config_changed = false;
 
-    let pointer_near_top = ctx
-        .input(|i| i.pointer.hover_pos())
-        .is_some_and(|p| p.y <= 18.0);
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    let hover_reveal = viewer.is_fullscreen
+        && (!viewer.relative_mouse_mode || viewer.fullscreen_bar_visible)
+        && pointer_pos.is_some_and(|p| p.y <= 8.0 || (viewer.fullscreen_bar_visible && p.y <= 86.0));
     let show_toolbar =
-        !viewer.is_fullscreen || viewer.fullscreen_toolbar_pinned || pointer_near_top;
+        !viewer.is_fullscreen || viewer.fullscreen_bar_visible || hover_reveal;
 
     if show_toolbar {
+        viewer.cursor_lock.set_locked(false);
         egui::TopBottomPanel::top("viewer_toolbar")
             .frame(
                 egui::Frame::none()
@@ -97,7 +127,6 @@ pub fn render_viewer(
             .exact_height(68.0)
             .show_inside(ui, |ui| {
                 ui.vertical(|ui| {
-                    // Row 1: Remote identity, link type, metrics, byte counters, fullscreen & disconnect
                     ui.horizontal(|ui| {
                         let host_label = if stats.host_name.is_empty() {
                             "远程桌面".to_string()
@@ -118,19 +147,14 @@ pub fn render_viewer(
 
                         ui.separator();
                         let link_text = if stats.link_info.mode_label.is_empty() {
-                            "链路探测中".to_string()
+                            "UDP v4 探测中".to_string()
                         } else {
                             stats.link_info.mode_label.clone()
                         };
-                        let link_tooltip = format!(
-                            "本地: {}\n对端: {}",
-                            stats.link_info.local_addr, stats.link_info.peer_addr
-                        );
                         ui.colored_label(
                             egui::Color32::from_rgb(100, 185, 255),
                             format!("链路: {link_text}"),
-                        )
-                        .on_hover_text(link_tooltip);
+                        );
 
                         ui.separator();
                         let rtt_str = stats
@@ -138,8 +162,16 @@ pub fn render_viewer(
                             .map(|ms| format!("{ms}ms"))
                             .unwrap_or_else(|| "--".into());
                         ui.label(format!(
-                            "{:.0} FPS · RTT {} · ↓{:.0} KB/s",
-                            stats.fps, rtt_str, stats.kbps
+                            "{:.0} FPS · RTT {} · ↓{:.0} KB/s · Q{} FEC:{}",
+                            stats.fps,
+                            rtt_str,
+                            stats.kbps,
+                            stats.effective_quality,
+                            if stats.fec_group_size == 0 {
+                                "关".to_string()
+                            } else {
+                                format!("1/{}", stats.fec_group_size)
+                            }
                         ));
 
                         let loss_color = if stats.loss_rate_pct < 2.0 {
@@ -184,19 +216,24 @@ pub fn render_viewer(
                             };
                             if ui.button(fs_label).clicked() {
                                 viewer.is_fullscreen = !viewer.is_fullscreen;
+                                viewer.fullscreen_bar_visible = false;
+                                if !viewer.is_fullscreen {
+                                    viewer.cursor_lock.set_locked(false);
+                                }
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
                                     viewer.is_fullscreen,
                                 ));
                             }
 
                             if viewer.is_fullscreen {
-                                ui.checkbox(&mut viewer.fullscreen_toolbar_pinned, "固定工具栏");
+                                if ui.button("隐藏栏 (Ctrl+Alt+Shift+M)").clicked() {
+                                    viewer.fullscreen_bar_visible = false;
+                                }
                             }
                         });
                     });
 
                     ui.add_space(2.0);
-                    // Row 2: Quality, FPS, Scale, View, Audio, Privacy Screen, Workstation Lock
                     ui.horizontal(|ui| {
                         ui.label("画质:");
                         if ui
@@ -254,8 +291,12 @@ pub fn render_viewer(
                             .changed()
                             && !viewer.control_enabled
                         {
+                            viewer.cursor_lock.set_locked(false);
                             client.send_input(InputEvent::ReleaseAllKeys);
                             viewer.prev_modifiers = egui::Modifiers::NONE;
+                        }
+                        if viewer.is_fullscreen {
+                            ui.checkbox(&mut viewer.relative_mouse_mode, "游戏锁鼠");
                         }
 
                         if ui
@@ -277,25 +318,19 @@ pub fn render_viewer(
                         };
                         if ui
                             .add(privacy_btn)
-                            .on_hover_text("开启后被控端物理屏幕黑屏防窥，远端画面仍正常操作")
                             .clicked()
                         {
                             client.set_privacy_screen(!stats.privacy_screen_active);
                         }
 
-                        if ui
-                            .button("锁定远端")
-                            .on_hover_text("调用 LockWorkStation 锁定远端 Windows 会话")
-                            .clicked()
-                        {
+                        if ui.button("锁定远端").clicked() {
                             client.lock_remote_workstation();
                         }
-
                         if ui.button("释放按键").clicked() {
                             client.send_input(InputEvent::ReleaseAllKeys);
                             viewer.prev_modifiers = egui::Modifiers::NONE;
                         }
-                        if ui.button("Win").on_hover_text("发送 Win 键").clicked() {
+                        if ui.button("Win").clicked() {
                             client.send_input(InputEvent::Key {
                                 vk: VK_LWIN,
                                 pressed: true,
@@ -308,39 +343,6 @@ pub fn render_viewer(
                     });
                 });
             });
-    } else if viewer.is_fullscreen {
-        // Subtle floating top-center hint pill when toolbar is auto-hidden in fullscreen.
-        egui::Area::new(egui::Id::new("fullscreen_hint_pill"))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 6.0))
-            .show(ctx, |ui| {
-                egui::Frame::none()
-                    .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 185))
-                    .rounding(egui::Rounding::same(14.0))
-                    .inner_margin(egui::Margin::symmetric(12.0, 4.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("全屏模式 · 移至顶部显示工具栏 · F11 退出")
-                                    .small()
-                                    .color(egui::Color32::LIGHT_GRAY),
-                            );
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("退出")
-                                            .small()
-                                            .color(egui::Color32::WHITE),
-                                    )
-                                    .fill(ACCENT_BLUE),
-                                )
-                                .clicked()
-                            {
-                                viewer.is_fullscreen = false;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                            }
-                        });
-                    });
-            });
     }
 
     if config_changed {
@@ -348,6 +350,7 @@ pub fn render_viewer(
     }
 
     if disconnect_clicked {
+        viewer.cursor_lock.set_locked(false);
         if viewer.is_fullscreen {
             viewer.is_fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -357,7 +360,6 @@ pub fn render_viewer(
         return ViewerAction::Disconnect(None);
     }
 
-    // Main screen viewport.
     egui::CentralPanel::default()
         .frame(egui::Frame::none().fill(egui::Color32::from_rgb(8, 12, 20)))
         .show_inside(ui, |ui| {
@@ -366,7 +368,7 @@ pub fn render_viewer(
                     ui.vertical_centered(|ui| {
                         ui.spinner();
                         ui.add_space(8.0);
-                        ui.label("正在握手并验证连接凭证...");
+                        ui.label("正在通过 UDP v4 握手并验证连接凭证...");
                     });
                 });
                 return;
@@ -419,7 +421,7 @@ pub fn render_viewer(
                 drawn_rect
             };
 
-            handle_remote_input(ctx, client, viewer, image_rect);
+            handle_remote_input(ctx, client, viewer, image_rect, show_toolbar);
         });
 
     ViewerAction::None
@@ -430,20 +432,34 @@ fn handle_remote_input(
     client: &ClientHandle,
     viewer: &mut ViewerState,
     image_rect: egui::Rect,
+    toolbar_visible: bool,
 ) {
     let focused = ctx.input(|i| i.focused);
     if viewer.was_focused && !focused && viewer.control_enabled {
+        viewer.cursor_lock.set_locked(false);
         client.send_input(InputEvent::ReleaseAllKeys);
         viewer.prev_modifiers = egui::Modifiers::NONE;
     }
     viewer.was_focused = focused;
 
     if !viewer.control_enabled || !focused || !image_rect.is_positive() {
+        viewer.cursor_lock.set_locked(false);
         return;
     }
 
     if ctx.wants_keyboard_input() {
+        viewer.cursor_lock.set_locked(false);
         return;
+    }
+
+    let use_rel_lock = viewer.is_fullscreen && viewer.relative_mouse_mode && !toolbar_visible;
+    viewer.cursor_lock.set_locked(use_rel_lock);
+    if use_rel_lock {
+        let (dx, dy) = viewer.cursor_lock.poll_relative_delta();
+        if dx != 0 || dy != 0 {
+            client.send_input(InputEvent::MouseMoveRel { dx, dy });
+        }
+        ctx.request_repaint_after(Duration::from_millis(4));
     }
 
     let (pointer_pos, events, modifiers, scroll_delta) = ctx.input(|i| {
@@ -455,18 +471,20 @@ fn handle_remote_input(
         )
     });
 
-    if let Some(pos) = pointer_pos {
-        if image_rect.contains(pos)
-            && viewer.last_mouse_move_sent.elapsed() >= Duration::from_millis(12)
-        {
-            let (nx, ny) = normalize_in_rect(pos, image_rect);
-            client.send_input(InputEvent::MouseMove { x: nx, y: ny });
-            viewer.last_mouse_move_sent = Instant::now();
+    if !use_rel_lock {
+        if let Some(pos) = pointer_pos {
+            if image_rect.contains(pos)
+                && viewer.last_mouse_move_sent.elapsed() >= Duration::from_millis(8)
+            {
+                let (nx, ny) = normalize_in_rect(pos, image_rect);
+                client.send_input(InputEvent::MouseMove { x: nx, y: ny });
+                viewer.last_mouse_move_sent = Instant::now();
+            }
         }
     }
 
-    if let Some(pos) = pointer_pos {
-        if image_rect.contains(pos) && (scroll_delta.x.abs() > 0.1 || scroll_delta.y.abs() > 0.1) {
+    if scroll_delta.x.abs() > 0.1 || scroll_delta.y.abs() > 0.1 {
+        if use_rel_lock || pointer_pos.is_some_and(|p| image_rect.contains(p)) {
             client.send_input(InputEvent::MouseWheel {
                 delta_x: scroll_delta.x / 40.0,
                 delta_y: scroll_delta.y / 40.0,
@@ -497,9 +515,11 @@ fn handle_remote_input(
                 pressed,
                 ..
             } => {
-                if !pressed || image_rect.contains(pos) {
-                    let (nx, ny) = normalize_in_rect(pos, image_rect);
-                    client.send_input(InputEvent::MouseMove { x: nx, y: ny });
+                if use_rel_lock || !pressed || image_rect.contains(pos) {
+                    if !use_rel_lock {
+                        let (nx, ny) = normalize_in_rect(pos, image_rect);
+                        client.send_input(InputEvent::MouseMove { x: nx, y: ny });
+                    }
                     let btn = match button {
                         egui::PointerButton::Primary => Some(MouseBtn::Left),
                         egui::PointerButton::Secondary => Some(MouseBtn::Right),
@@ -518,9 +538,13 @@ fn handle_remote_input(
                 key,
                 pressed,
                 repeat,
+                modifiers: ev_mod,
                 ..
             } => {
-                if key == egui::Key::F11 || (repeat && pressed) {
+                let is_shortcut = key == egui::Key::F11
+                    || ((ev_mod.ctrl && ev_mod.alt && ev_mod.shift)
+                        && matches!(key, egui::Key::M | egui::Key::Z));
+                if is_shortcut || (repeat && pressed) {
                     continue;
                 }
                 if let Some(vk) = egui_key_to_vk(key) {

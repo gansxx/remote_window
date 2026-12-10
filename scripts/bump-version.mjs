@@ -43,6 +43,7 @@ function maxTagSemver() {
 const cargoPath = path.resolve("Cargo.toml");
 const cargoLockPath = path.resolve("Cargo.lock");
 const gradlePath = path.resolve("android/app/build.gradle.kts");
+const winuiCsprojPath = path.resolve("winui/RemoteWindow.WinUI/RemoteWindow.WinUI.csproj");
 
 const cargoText = fs.readFileSync(cargoPath, "utf8");
 const cargoMatch = cargoText.match(/^version\s*=\s*"([^"]+)"/m);
@@ -90,6 +91,12 @@ if (apply) {
   let newGradle = gradleText.replace(/versionName\s*=\s*"[^"]+"/, `versionName = "${version}"`);
   newGradle = newGradle.replace(/versionCode\s*=\s*\d+/, `versionCode = ${versionCode}`);
   fs.writeFileSync(gradlePath, newGradle, "utf8");
+
+  if (fs.existsSync(winuiCsprojPath)) {
+    const csprojText = fs.readFileSync(winuiCsprojPath, "utf8");
+    const newCsproj = csprojText.replace(/<Version>[^<]+<\/Version>/, `<Version>${version}</Version>`);
+    fs.writeFileSync(winuiCsprojPath, newCsproj, "utf8");
+  }
 }
 
 if (ghOutPath) {

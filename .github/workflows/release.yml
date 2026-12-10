@@ -40,27 +40,40 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Patch Cargo version in workspace
+      - name: Setup .NET 8 SDK (WinUI 3)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Patch Cargo & WinUI version in workspace
         run: node scripts/bump-version.mjs --set-version "${{ needs.version.outputs.version }}" --apply
 
       - name: Run Rust unit & E2E tests
         run: cargo test --locked
 
-      - name: Build Windows Release EXE
+      - name: Build Windows Release DLL & EXE
         run: cargo build --release --locked
 
-      - name: Stage Windows Release Asset
+      - name: Publish WinUI 3 Desktop Frontend
+        run: |
+          dotnet publish winui/RemoteWindow.WinUI/RemoteWindow.WinUI.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true -o publish-winui
+
+      - name: Stage Windows Release Assets
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           $ver = "${{ needs.version.outputs.version }}"
           Copy-Item "target\release\remote_window.exe" "release-assets\remote_window-v$ver-windows-x86_64.exe"
+          Copy-Item "target\release\remote_window.dll" "publish-winui\remote_window.dll" -Force
+          Compress-Archive -Path "publish-winui\*" -DestinationPath "release-assets\remote_window-v$ver-winui-x64.zip" -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-release-assets
-          path: release-assets/*.exe
+          path: |
+            release-assets/*.exe
+            release-assets/*.zip
 
   build-android:
     needs: version

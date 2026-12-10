@@ -3,6 +3,7 @@ pub mod auth;
 pub mod capture;
 pub mod client;
 pub mod codec;
+pub mod ffi;
 pub mod host;
 pub mod input;
 pub mod privacy;

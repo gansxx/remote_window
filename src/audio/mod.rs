@@ -1,3 +1,4 @@
+pub mod adpcm;
 pub mod capture;
 pub mod playback;
 

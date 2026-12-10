@@ -2,13 +2,14 @@ use remote_window::audio::SyntheticAudioCapturer;
 use remote_window::capture::SyntheticCapturer;
 use remote_window::client::{ClientHandle, ClientState};
 use remote_window::host::{AudioCapturerFactory, CapturerFactory, HostConfig, HostHandle};
-use remote_window::protocol::{ClientMessage, StreamConfig};
+use remote_window::protocol::{ClientMessage, InputEvent, StreamConfig};
+use remote_window::transport::udp::probe_udp_host;
 use remote_window::transport::Endpoint;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[test]
-fn end_to_end_auth_trust_token_privacy_audio_and_stats() {
+fn end_to_end_udp_v4_auth_fec_dirty_rect_audio_mouse_and_passwordless_reconnect() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -44,9 +45,15 @@ fn end_to_end_auth_trust_token_privacy_audio_and_stats() {
         std::thread::sleep(Duration::from_millis(25));
     };
 
-    // 1. Verify wrong password is rejected cleanly.
+    // 0. UDP probe should respond online without occupying active session.
+    let rtt = rt
+        .block_on(probe_udp_host(&listen_addr, Duration::from_secs(2)))
+        .expect("UDP host probe should respond");
+    assert!(rtt < 2000);
+
+    // 1. Verify wrong password is rejected cleanly over UDP v4.
     let bad_client = ClientHandle::connect_with_options(
-        Endpoint::DirectTcp {
+        Endpoint::DirectUdp {
             addr: listen_addr.clone(),
         },
         "wrong-password".to_string(),
@@ -78,10 +85,11 @@ fn end_to_end_auth_trust_token_privacy_audio_and_stats() {
     }
     drop(bad_client);
 
-    // 2. Connect with password + client_id to earn a trust token, verify video/audio/privacy/bytes.
+    // 2. Connect with password + client_id under simulated 8% UDP shard loss to verify
+    //    adaptive FEC + IMA-ADPCM audio + relative/abs mouse + stats + trust token issuance.
     let client_id = "test-device-cid-01".to_string();
-    let client = ClientHandle::connect_ex(
-        Endpoint::DirectTcp {
+    let client = ClientHandle::connect_with_simulation(
+        Endpoint::DirectUdp {
             addr: listen_addr.clone(),
         },
         "test-pass-88".to_string(),
@@ -89,12 +97,13 @@ fn end_to_end_auth_trust_token_privacy_audio_and_stats() {
         client_id.clone(),
         "Test-Laptop".to_string(),
         StreamConfig {
-            jpeg_quality: 60,
-            target_fps: 20,
-            scale_percent: 50,
+            jpeg_quality: 75,
+            target_fps: 24,
+            scale_percent: 100,
             audio_enabled: true,
         },
         false,
+        8, // simulate 8% UDP packet loss on video shards!
         None,
         rt.handle(),
     );
@@ -103,7 +112,7 @@ fn end_to_end_auth_trust_token_privacy_audio_and_stats() {
     let mut got_frame = false;
     let mut got_pong = false;
     let mut got_audio = false;
-    let mut sent_ping = false;
+    let mut sent_inputs = false;
 
     while Instant::now() < frame_deadline {
         match client.state() {
@@ -111,22 +120,28 @@ fn end_to_end_auth_trust_token_privacy_audio_and_stats() {
                 panic!("client disconnected unexpectedly: {reason:?}");
             }
             ClientState::Connected => {
-                if !sent_ping {
+                if !sent_inputs {
                     client.update_config(StreamConfig {
-                        jpeg_quality: 65,
-                        target_fps: 25,
-                        scale_percent: 50,
+                        jpeg_quality: 70,
+                        target_fps: 30,
+                        scale_percent: 75,
                         audio_enabled: true,
                     });
+                    client.send_input(InputEvent::MouseMove { x: 0.4, y: 0.5 });
+                    client.send_input(InputEvent::MouseMoveRel { dx: 12, dy: -8 });
                     client.send(ClientMessage::Ping {
                         seq: 99,
                         timestamp_ms: 1,
                     });
-                    sent_ping = true;
+                    sent_inputs = true;
                 }
                 if let Some(frame) = client.latest_frame_if_newer(0) {
                     assert!(frame.capture_width > 0 && frame.capture_height > 0);
-                    assert!(frame.image.width() > 0 && frame.image.height() > 0);
+                    assert!(frame.width > 0 && frame.height > 0);
+                    assert_eq!(
+                        frame.bgra.len(),
+                        (frame.width as usize) * (frame.height as usize) * 4
+                    );
                     got_frame = true;
                 }
                 let stats = client.stats();
@@ -136,8 +151,9 @@ fn end_to_end_auth_trust_token_privacy_audio_and_stats() {
                 if stats.audio_frames_received > 0 && stats.audio_peak_rms > 500.0 {
                     got_audio = true;
                 }
-                if got_frame && got_pong && got_audio {
-                    assert!(!stats.link_info.mode_label.is_empty());
+                if got_frame && got_pong && got_audio && stats.total_video_frames >= 5 {
+                    assert_eq!(stats.protocol_label, "UDP v4");
+                    assert!(stats.link_info.mode_label.contains("UDP"));
                     assert!((0.0..=100.0).contains(&stats.loss_rate_pct));
                     assert!(stats.total_rx_bytes > 0);
                     assert!(stats.total_tx_bytes > 0);
@@ -149,9 +165,12 @@ fn end_to_end_auth_trust_token_privacy_audio_and_stats() {
         std::thread::sleep(Duration::from_millis(40));
     }
 
-    assert!(got_frame, "expected at least one decoded VideoFrame");
-    assert!(got_pong, "expected RTT update from Pong");
-    assert!(got_audio, "expected non-silent synthetic AudioFrame stream");
+    assert!(got_frame, "expected decoded VideoFrame over UDP v4");
+    assert!(got_pong, "expected RTT update from UDP Pong");
+    assert!(
+        got_audio,
+        "expected non-silent IMA-ADPCM AudioPacket stream"
+    );
 
     let first_stats = client.stats();
     let issued_token = first_stats
@@ -164,9 +183,9 @@ fn end_to_end_auth_trust_token_privacy_audio_and_stats() {
     client.disconnect();
     std::thread::sleep(Duration::from_millis(150));
 
-    // 3. Reconnect WITHOUT password using the issued TrustedToken.
+    // 3. Reconnect WITHOUT password using the issued TrustedToken over UDP v4.
     let token_client = ClientHandle::connect_ex(
-        Endpoint::DirectTcp { addr: listen_addr },
+        Endpoint::DirectUdp { addr: listen_addr },
         String::new(), // empty password: must succeed purely via trust token!
         Some(issued_token),
         client_id,
@@ -197,7 +216,7 @@ fn end_to_end_auth_trust_token_privacy_audio_and_stats() {
     }
     assert!(
         token_connected,
-        "expected passwordless TrustedToken connection to receive video frames"
+        "expected passwordless TrustedToken UDP connection to receive video frames"
     );
 
     token_client.disconnect();

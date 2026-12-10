@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="RemoteWindow.WinUI.Pages.ViewerPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Background="#080C14">
+
+    <Grid
+        x:Name="RootGrid"
+        PointerMoved="RootGrid_PointerMoved"
+        PointerPressed="RootGrid_PointerPressed"
+        PointerReleased="RootGrid_PointerReleased"
+        PointerWheelChanged="RootGrid_PointerWheelChanged">
+
+        <!-- Remote Screen Viewport -->
+        <ScrollViewer
+            x:Name="CanvasScroll"
+            HorizontalScrollBarVisibility="Disabled"
+            VerticalScrollBarVisibility="Disabled"
+            ZoomMode="Disabled"
+            Background="#080C14">
+            <Image
+                x:Name="RemoteImage"
+                Stretch="Uniform"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center" />
+        </ScrollViewer>
+
+        <!-- Handshake Loading Overlay -->
+        <StackPanel
+            x:Name="ConnectingOverlay"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Center"
+            Spacing="12">
+            <ProgressRing IsActive="True" Width="46" Height="46" />
+            <TextBlock Text="正在通过 UDP v4 握手并验证连接凭证..." Foreground="#E2E8F0" FontSize="14" />
+        </StackPanel>
+
+        <!-- Ephemeral 2.5s Fullscreen Entry Hint (never persistent) -->
+        <Border
+            x:Name="EphemeralToast"
+            Visibility="Collapsed"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Top"
+            Margin="0,16,0,0"
+            Background="#D90F172A"
+            BorderBrush="#475569"
+            BorderThickness="1"
+            CornerRadius="16"
+            Padding="16,7">
+            <TextBlock
+                x:Name="EphemeralToastText"
+                Text="已进入全屏单鼠标模式 · Ctrl+Alt+Shift+M 呼出管理栏 · Ctrl+Alt+Shift+Z 切换鼠标模式 · F11 退出"
+                Foreground="#E2E8F0"
+                FontSize="12" />
+        </Border>
+
+        <!-- Management Toolbar (Always visible in windowed mode; strictly hidden in fullscreen until top hover or Ctrl+Alt+Shift+M) -->
+        <Border
+            x:Name="ToolbarPanel"
+            VerticalAlignment="Top"
+            Background="#EB131C2E"
+            BorderBrush="#334155"
+            BorderThickness="0,0,0,1"
+            Padding="12,6">
+            <StackPanel Spacing="6">
+                <!-- Row 1: Identity, Link, Metrics, Bytes, Fullscreen & Disconnect -->
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                        <TextBlock x:Name="HostLabel" Text="远程桌面" FontWeight="SemiBold" Foreground="#F8FAFC" />
+                        <TextBlock x:Name="ResLabel" Foreground="#94A3B8" FontSize="12" VerticalAlignment="Center" />
+                        <TextBlock x:Name="LinkLabel" Text="UDP v4" Foreground="#60A5FA" FontSize="12" VerticalAlignment="Center" />
+                        <TextBlock x:Name="MetricsLabel" Text="0 FPS · RTT --" Foreground="#E2E8F0" FontSize="12" VerticalAlignment="Center" />
+                        <TextBlock x:Name="LossLabel" Text="丢包 0.0%" Foreground="#34D399" FontSize="12" VerticalAlignment="Center" />
+                        <TextBlock x:Name="BytesLabel" Text="总计 ↓0 B / ↑0 B" Foreground="#94A3B8" FontSize="12" VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                        <Button x:Name="HideBarBtn" Content="收起管理栏" Visibility="Collapsed" Click="HideBar_Click" />
+                        <Button x:Name="FullscreenBtn" Content="全屏 (F11)" Click="Fullscreen_Click" />
+                        <Button Content="断开" Background="#B91C1C" Foreground="White" Click="Disconnect_Click" />
+                    </StackPanel>
+                </Grid>
+
+                <!-- Row 2: Quality, FPS, Scale, Mode & Security Controls -->
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                    <TextBlock Text="画质" VerticalAlignment="Center" Foreground="#CBD5E1" FontSize="12" />
+                    <Slider x:Name="QualitySlider" Width="110" Minimum="20" Maximum="95" Value="70" ValueChanged="ConfigChanged" />
+
+                    <TextBlock Text="帧率" VerticalAlignment="Center" Foreground="#CBD5E1" FontSize="12" />
+                    <ComboBox x:Name="FpsCombo" Width="76" SelectedIndex="3" SelectionChanged="ConfigComboChanged">
+                        <ComboBoxItem Content="10" Tag="10" />
+                        <ComboBoxItem Content="15" Tag="15" />
+                        <ComboBoxItem Content="24" Tag="24" />
+                        <ComboBoxItem Content="30" Tag="30" />
+                        <ComboBoxItem Content="60" Tag="60" />
+                    </ComboBox>
+
+                    <TextBlock Text="缩放" VerticalAlignment="Center" Foreground="#CBD5E1" FontSize="12" />
+                    <ComboBox x:Name="ScaleCombo" Width="82" SelectedIndex="2" SelectionChanged="ConfigComboChanged">
+                        <ComboBoxItem Content="50%" Tag="50" />
+                        <ComboBoxItem Content="75%" Tag="75" />
+                        <ComboBoxItem Content="100%" Tag="100" />
+                    </ComboBox>
+
+                    <CheckBox x:Name="FitCheck" Content="自适应" IsChecked="True" Checked="FitCheck_Changed" Unchecked="FitCheck_Changed" />
+                    <CheckBox x:Name="ControlCheck" Content="控屏" IsChecked="True" Checked="ControlCheck_Changed" Unchecked="ControlCheck_Changed" />
+                    <CheckBox x:Name="RelMouseCheck" Content="游戏相对鼠标" IsChecked="True" Checked="RelMouseCheck_Changed" Unchecked="RelMouseCheck_Changed" />
+                    <CheckBox x:Name="AudioCheck" Content="声音" IsChecked="True" Checked="AudioCheck_Changed" Unchecked="AudioCheck_Changed" />
+
+                    <Button x:Name="PrivacyBtn" Content="防窥黑屏" Click="Privacy_Click" />
+                    <Button Content="锁定远端" Click="LockWorkstation_Click" />
+                    <Button Content="释放按键" Click="ReleaseKeys_Click" />
+                    <Button Content="Win键" Click="SendWin_Click" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Page>

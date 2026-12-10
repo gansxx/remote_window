@@ -1,22 +1,28 @@
+use crate::audio::adpcm::encode_stereo_i16_to_adpcm;
 use crate::audio::capture::WasapiLoopbackCapturer;
-use crate::audio::{AudioCapturer, AudioError};
+use crate::audio::{is_near_silent_pcm_i16_le, AudioCapturer, AudioError};
 use crate::auth::{generate_nonce, generate_random_hex_token, verify_auth_response};
 use crate::capture::{
     AutoCapturer, CaptureEngine, CaptureError, CaptureOutcome, CapturedFrame, ScreenCapturer,
 };
-use crate::codec::encode_bgra_to_jpeg;
+use crate::codec::{compute_dirty_rect, downscale_bgra, encode_bgra_rect_to_jpeg, encode_scaled_bgra_to_jpeg, DirtyRect};
 use crate::input::InputInjector;
 use crate::privacy::{lock_workstation, PrivacyCurtain};
 use crate::protocol::{
-    read_message, write_message, AuthKind, ClientMessage, ServerMessage, StreamConfig,
-    PROTOCOL_VERSION,
+    encode_video_frame_payload, split_video_shards_with_fec, u16_to_norm, AuthKind, ControlCmd,
+    InputEvent, StreamConfig, UdpPacket, UdpPayload, ACK_CHANNEL_CONTROL, ACK_CHANNEL_INPUT,
+    AUDIO_CODEC_ADPCM, FRAME_KIND_DIRTY_RECT, FRAME_KIND_KEYFRAME, PROTOCOL_VERSION,
+    UDP_VIDEO_SHARD_PAYLOAD,
 };
 use crate::settings::AppSettings;
-use crate::transport::{bind_listener, LinkInfo, ListenMode, SessionStream};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::transport::udp::configure_udp_socket_buffers;
+use crate::transport::{classify_link_type, LinkInfo};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone)]
@@ -46,6 +52,8 @@ pub struct HostStatus {
     pub screen_size: (u32, u32),
     pub fps: f32,
     pub kbps: f32,
+    pub effective_quality: u8,
+    pub fec_group_size: u8,
     pub audio_active: bool,
     pub audio_kbps: f32,
     pub privacy_screen_active: bool,
@@ -144,19 +152,36 @@ impl Drop for HostHandle {
     }
 }
 
-struct ActiveSessionGuard {
-    flag: Arc<AtomicBool>,
+struct PendingChallenge {
+    nonce: [u8; 32],
+    session_id: u32,
+    created_at: Instant,
+}
+
+struct ActivePeerSession {
+    peer: SocketAddr,
+    session_id: u32,
+    issued_trust_token: Option<String>,
+    pkt_tx: mpsc::Sender<UdpPacket>,
+}
+
+struct SessionEndedGuard {
+    done_tx: mpsc::UnboundedSender<(SocketAddr, u32)>,
+    peer: SocketAddr,
+    session_id: u32,
     status: Arc<Mutex<HostStatus>>,
 }
 
-impl Drop for ActiveSessionGuard {
+impl Drop for SessionEndedGuard {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::SeqCst);
+        let _ = self.done_tx.send((self.peer, self.session_id));
         let mut st = self.status.lock().unwrap();
         st.active_client = None;
         st.link_info = None;
         st.fps = 0.0;
         st.kbps = 0.0;
+        st.effective_quality = 0;
+        st.fec_group_size = 0;
         st.audio_active = false;
         st.audio_kbps = 0.0;
         st.privacy_screen_active = false;
@@ -170,23 +195,26 @@ async fn run_host(
     mut stop_rx: watch::Receiver<bool>,
     status: Arc<Mutex<HostStatus>>,
 ) -> anyhow::Result<()> {
-    let listener = bind_listener(ListenMode::DirectTcp {
-        bind_addr: config.bind_addr.clone(),
-    })
-    .await?;
+    let socket = Arc::new(UdpSocket::bind(&config.bind_addr).await?);
+    configure_udp_socket_buffers(&socket, 2 * 1024 * 1024);
+    let local_addr = socket.local_addr()?;
 
     {
         let mut st = status.lock().unwrap();
         st.running = true;
-        st.listening_addr = listener.local_desc();
+        st.listening_addr = local_addr.to_string();
         st.last_error = None;
     }
-    log::info!("Host listening on {}", listener.local_desc());
+    log::info!("Host UDP v4 listening on {local_addr}");
 
-    let session_active = Arc::new(AtomicBool::new(false));
     let password = Arc::new(config.password);
     let memory_trust = Arc::new(Mutex::new(HashMap::<String, String>::new()));
     let persist_trust = config.persist_trust;
+
+    let mut pending_challenges: HashMap<SocketAddr, PendingChallenge> = HashMap::new();
+    let mut active_session: Option<ActivePeerSession> = None;
+    let (session_done_tx, mut session_done_rx) = mpsc::unbounded_channel::<(SocketAddr, u32)>();
+    let mut recv_buf = vec![0u8; 4096];
 
     loop {
         tokio::select! {
@@ -195,51 +223,312 @@ async fn run_host(
                     break;
                 }
             }
-            accept_res = listener.accept() => {
-                match accept_res {
-                    Ok(session_stream) => {
-                        if session_active
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_err()
-                        {
-                            tokio::spawn(async move {
-                                let _ = reject_busy_client(session_stream).await;
-                            });
+            Some((ended_peer, ended_sid)) = session_done_rx.recv() => {
+                if active_session.as_ref().is_some_and(|s| s.peer == ended_peer && s.session_id == ended_sid) {
+                    active_session = None;
+                }
+            }
+            recv_res = socket.recv_from(&mut recv_buf) => {
+                let (n, peer) = match recv_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        log::warn!("Host UDP recv_from error: {err}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                };
+                let Ok(pkt) = UdpPacket::decode(&recv_buf[..n]) else {
+                    continue;
+                };
+
+                // Prune stale handshake challenges older than 20s
+                pending_challenges.retain(|_, ch| ch.created_at.elapsed() < Duration::from_secs(20));
+
+                match pkt.payload {
+                    UdpPayload::AuthHello { proto_ver: _, probe_only, .. } => {
+                        let (screen_w, screen_h) = query_screen_metrics();
+                        let host_name = std::env::var("COMPUTERNAME")
+                            .unwrap_or_else(|_| "Windows-Host".to_string());
+
+                        if probe_only {
+                            let rsp = UdpPacket {
+                                flags: 0,
+                                session_id: 0,
+                                seq: pkt.seq,
+                                payload: UdpPayload::AuthChallenge {
+                                    proto_ver: PROTOCOL_VERSION,
+                                    probe_only: true,
+                                    nonce: [0u8; 32],
+                                    screen_w,
+                                    screen_h,
+                                    host_name,
+                                },
+                            };
+                            if let Ok(wire) = rsp.encode() {
+                                let _ = socket.send_to(&wire, peer).await;
+                            }
                             continue;
                         }
 
-                        let guard_flag = Arc::clone(&session_active);
-                        let st_clone = Arc::clone(&status);
-                        let pw_clone = Arc::clone(&password);
-                        let trust_clone = Arc::clone(&memory_trust);
-                        let factory_clone = Arc::clone(&capturer_factory);
-                        let audio_clone = Arc::clone(&audio_factory);
-                        let stop_clone = stop_rx.clone();
-                        tokio::spawn(async move {
-                            let _guard = ActiveSessionGuard {
-                                flag: guard_flag,
-                                status: st_clone.clone(),
+                        if active_session.as_ref().is_some_and(|s| s.peer != peer) {
+                            let reject = UdpPacket {
+                                flags: 0,
+                                session_id: 0,
+                                seq: pkt.seq,
+                                payload: UdpPayload::AuthResult {
+                                    ok: false,
+                                    reason: Some("当前已有控制端连接，仅支持单客户端控制".into()),
+                                    issued_trust_token: None,
+                                },
                             };
-                            if let Err(err) = handle_session(
-                                session_stream,
-                                &pw_clone,
-                                persist_trust,
-                                trust_clone,
-                                factory_clone,
-                                audio_clone,
-                                stop_clone,
-                                st_clone.clone(),
-                            )
-                            .await
-                            {
-                                log::warn!("Host session ended: {err}");
-                                st_clone.lock().unwrap().last_error = Some(err.to_string());
+                            if let Ok(wire) = reject.encode() {
+                                let _ = socket.send_to(&wire, peer).await;
                             }
+                            continue;
+                        }
+
+                        let entry = pending_challenges.entry(peer).or_insert_with(|| PendingChallenge {
+                            nonce: generate_nonce(),
+                            session_id: rand_session_id(),
+                            created_at: Instant::now(),
                         });
+                        let challenge = UdpPacket {
+                            flags: 0,
+                            session_id: entry.session_id,
+                            seq: pkt.seq,
+                            payload: UdpPayload::AuthChallenge {
+                                proto_ver: PROTOCOL_VERSION,
+                                probe_only: false,
+                                nonce: entry.nonce,
+                                screen_w,
+                                screen_h,
+                                host_name,
+                            },
+                        };
+                        if let Ok(wire) = challenge.encode() {
+                            let _ = socket.send_to(&wire, peer).await;
+                        }
                     }
-                    Err(err) => {
-                        log::warn!("Host accept error: {err}");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    UdpPayload::AuthResponse {
+                        proto_ver,
+                        auth_kind,
+                        initial_config,
+                        response,
+                        client_id,
+                        client_name,
+                    } => {
+                        // Duplicate AuthResponse retry after session already authenticated
+                        if let Some(active) = active_session.as_ref() {
+                            if active.peer == peer && pkt.session_id == active.session_id {
+                                let ok_pkt = UdpPacket {
+                                    flags: 0,
+                                    session_id: active.session_id,
+                                    seq: pkt.seq,
+                                    payload: UdpPayload::AuthResult {
+                                        ok: true,
+                                        reason: None,
+                                        issued_trust_token: active.issued_trust_token.clone(),
+                                    },
+                                };
+                                if let Ok(wire) = ok_pkt.encode() {
+                                    let _ = socket.send_to(&wire, peer).await;
+                                }
+                                continue;
+                            } else {
+                                let reject = UdpPacket {
+                                    flags: 0,
+                                    session_id: pkt.session_id,
+                                    seq: pkt.seq,
+                                    payload: UdpPayload::AuthResult {
+                                        ok: false,
+                                        reason: Some("当前已有控制端连接，仅支持单客户端控制".into()),
+                                        issued_trust_token: None,
+                                    },
+                                };
+                                if let Ok(wire) = reject.encode() {
+                                    let _ = socket.send_to(&wire, peer).await;
+                                }
+                                continue;
+                            }
+                        }
+
+                        let Some(ch) = pending_challenges.get(&peer) else {
+                            continue;
+                        };
+                        if pkt.session_id != ch.session_id {
+                            continue;
+                        }
+                        let nonce = ch.nonce;
+                        let sid = ch.session_id;
+
+                        if proto_ver != PROTOCOL_VERSION {
+                            let fail = UdpPacket {
+                                flags: 0,
+                                session_id: sid,
+                                seq: pkt.seq,
+                                payload: UdpPayload::AuthResult {
+                                    ok: false,
+                                    reason: Some(format!("协议版本不匹配 (期望 v{PROTOCOL_VERSION})")),
+                                    issued_trust_token: None,
+                                },
+                            };
+                            if let Ok(wire) = fail.encode() {
+                                let _ = socket.send_to(&wire, peer).await;
+                            }
+                            continue;
+                        }
+
+                        let auth_outcome: Result<Option<String>, String> = match auth_kind {
+                            AuthKind::Password => {
+                                if !verify_auth_response(&password, &nonce, &response) {
+                                    Err("访问密码错误".into())
+                                } else {
+                                    let issued = if !client_id.trim().is_empty() {
+                                        let tok = generate_random_hex_token(32);
+                                        memory_trust
+                                            .lock()
+                                            .unwrap()
+                                            .insert(client_id.clone(), tok.clone());
+                                        if persist_trust {
+                                            let mut s = AppSettings::load();
+                                            s.upsert_trusted_client(&client_id, &client_name, &tok);
+                                            if let Err(err) = s.save() {
+                                                log::warn!("Failed to persist trusted client token: {err}");
+                                            }
+                                        }
+                                        Some(tok)
+                                    } else {
+                                        None
+                                    };
+                                    Ok(issued)
+                                }
+                            }
+                            AuthKind::TrustedToken { client_id: cid } => {
+                                let stored_tok = if persist_trust {
+                                    AppSettings::load()
+                                        .find_trusted_token(&cid)
+                                        .map(|s| s.to_string())
+                                } else {
+                                    None
+                                }
+                                .or_else(|| memory_trust.lock().unwrap().get(&cid).cloned());
+
+                                let valid = stored_tok
+                                    .as_deref()
+                                    .is_some_and(|tok| verify_auth_response(tok, &nonce, &response));
+                                if !valid {
+                                    Err("免密信任凭证无效或已撤销，请使用访问密码重新连接".into())
+                                } else {
+                                    Ok(None)
+                                }
+                            }
+                        };
+
+                        match auth_outcome {
+                            Err(reason) => {
+                                let fail = UdpPacket {
+                                    flags: 0,
+                                    session_id: sid,
+                                    seq: pkt.seq,
+                                    payload: UdpPayload::AuthResult {
+                                        ok: false,
+                                        reason: Some(reason),
+                                        issued_trust_token: None,
+                                    },
+                                };
+                                if let Ok(wire) = fail.encode() {
+                                    let _ = socket.send_to(&wire, peer).await;
+                                }
+                            }
+                            Ok(issued_trust_token) => {
+                                pending_challenges.remove(&peer);
+                                let ok_pkt = UdpPacket {
+                                    flags: 0,
+                                    session_id: sid,
+                                    seq: pkt.seq,
+                                    payload: UdpPayload::AuthResult {
+                                        ok: true,
+                                        reason: None,
+                                        issued_trust_token: issued_trust_token.clone(),
+                                    },
+                                };
+                                if let Ok(wire) = ok_pkt.encode() {
+                                    let _ = socket.send_to(&wire, peer).await;
+                                }
+
+                                let peer_desc = peer.to_string();
+                                let link_info = LinkInfo {
+                                    mode_label: classify_link_type(&peer_desc, false),
+                                    local_addr: local_addr.to_string(),
+                                    peer_addr: peer_desc.clone(),
+                                };
+                                {
+                                    let mut st = status.lock().unwrap();
+                                    st.active_client = Some(peer_desc.clone());
+                                    st.link_info = Some(link_info.clone());
+                                    st.last_error = None;
+                                }
+                                log::info!(
+                                    "Authenticated UDP v4 client: {} ({})",
+                                    peer_desc,
+                                    link_info.mode_label
+                                );
+
+                                let (pkt_tx, pkt_rx) = mpsc::channel::<UdpPacket>(512);
+                                active_session = Some(ActivePeerSession {
+                                    peer,
+                                    session_id: sid,
+                                    issued_trust_token,
+                                    pkt_tx,
+                                });
+
+                                let sock_c = Arc::clone(&socket);
+                                let done_tx = session_done_tx.clone();
+                                let st_c = Arc::clone(&status);
+                                let cap_f = Arc::clone(&capturer_factory);
+                                let aud_f = Arc::clone(&audio_factory);
+                                let stop_c = stop_rx.clone();
+                                tokio::spawn(async move {
+                                    let _guard = SessionEndedGuard {
+                                        done_tx,
+                                        peer,
+                                        session_id: sid,
+                                        status: Arc::clone(&st_c),
+                                    };
+                                    run_udp_session(
+                                        sock_c,
+                                        peer,
+                                        sid,
+                                        initial_config.sanitized(),
+                                        pkt_rx,
+                                        cap_f,
+                                        aud_f,
+                                        stop_c,
+                                        st_c,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
+                    }
+                    _ => {
+                        let clear_active = if let Some(active) = active_session.as_ref() {
+                            if active.peer == peer && pkt.session_id == active.session_id {
+                                let is_disc = matches!(
+                                    pkt.payload,
+                                    UdpPayload::Control(ControlCmd::Disconnect)
+                                );
+                                let _ = active.pkt_tx.try_send(pkt);
+                                is_disc
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if clear_active {
+                            active_session = None;
+                        }
                     }
                 }
             }
@@ -249,232 +538,269 @@ async fn run_host(
     Ok(())
 }
 
-async fn reject_busy_client(mut session: SessionStream) -> anyhow::Result<()> {
-    let msg = ServerMessage::AuthResult {
-        ok: false,
-        reason: Some("当前已有控制端连接，仅支持单客户端控制".into()),
-        issued_trust_token: None,
-    };
-    let _ = tokio::time::timeout(
-        Duration::from_secs(3),
-        write_message(&mut session.stream, &msg),
-    )
-    .await;
-    Ok(())
+/// Adaptive Moonlight-style bitrate, quality, FPS, and XOR FEC controller.
+struct AdaptiveController {
+    user_config: StreamConfig,
+    effective_quality: u8,
+    effective_fps: u8,
+    fec_group_size: u8,
+    baseline_rtt_ms: Option<u16>,
+    good_streak_since: Instant,
+}
+
+impl AdaptiveController {
+    fn new(cfg: StreamConfig) -> Self {
+        let c = cfg.sanitized();
+        Self {
+            user_config: c,
+            effective_quality: c.jpeg_quality,
+            effective_fps: c.target_fps,
+            fec_group_size: 0,
+            baseline_rtt_ms: None,
+            good_streak_since: Instant::now(),
+        }
+    }
+
+    fn update_user_config(&mut self, cfg: StreamConfig) {
+        let c = cfg.sanitized();
+        self.user_config = c;
+        self.effective_quality = c.jpeg_quality;
+        self.effective_fps = c.target_fps;
+    }
+
+    fn on_feedback(&mut self, rtt_ms: u16, loss_permille: u16) {
+        if rtt_ms > 0 {
+            self.baseline_rtt_ms = Some(match self.baseline_rtt_ms {
+                Some(b) => b.min(rtt_ms),
+                None => rtt_ms,
+            });
+        }
+        let baseline = self.baseline_rtt_ms.unwrap_or(rtt_ms);
+        let rtt_spiking = rtt_ms > baseline.saturating_mul(2).saturating_add(45);
+
+        self.fec_group_size = if loss_permille < 10 {
+            0
+        } else if loss_permille < 50 {
+            8
+        } else if loss_permille < 150 {
+            4
+        } else {
+            2
+        };
+
+        if loss_permille >= 30 || rtt_spiking {
+            self.good_streak_since = Instant::now();
+            self.effective_quality = self.effective_quality.saturating_sub(10).max(28);
+            if loss_permille >= 100 {
+                self.effective_fps = self.user_config.target_fps.min(20).max(10);
+            }
+        } else if loss_permille < 10 && self.good_streak_since.elapsed() >= Duration::from_secs(1) {
+            self.effective_quality = self
+                .effective_quality
+                .saturating_add(8)
+                .min(self.user_config.jpeg_quality);
+            self.effective_fps = self.user_config.target_fps;
+        }
+    }
+}
+
+struct ReliableDeduper {
+    seen_set: HashSet<u32>,
+    order: VecDeque<u32>,
+    max_seq: u32,
+}
+
+impl ReliableDeduper {
+    fn new() -> Self {
+        Self {
+            seen_set: HashSet::new(),
+            order: VecDeque::new(),
+            max_seq: 0,
+        }
+    }
+
+    /// Returns `true` if `seq` has not been processed yet.
+    fn accept(&mut self, seq: u32) -> (bool, u32) {
+        self.max_seq = self.max_seq.max(seq);
+        if self.seen_set.contains(&seq) {
+            return (false, self.build_mask());
+        }
+        self.seen_set.insert(seq);
+        self.order.push_back(seq);
+        while self.order.len() > 128 {
+            if let Some(old) = self.order.pop_front() {
+                self.seen_set.remove(&old);
+            }
+        }
+        (true, self.build_mask())
+    }
+
+    fn build_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for bit in 0..32u32 {
+            let s = self.max_seq.saturating_sub(bit + 1);
+            if s > 0 && self.seen_set.contains(&s) {
+                mask |= 1u32 << bit;
+            }
+        }
+        mask
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_session(
-    mut session: SessionStream,
-    password: &str,
-    persist_trust: bool,
-    memory_trust: Arc<Mutex<HashMap<String, String>>>,
+async fn run_udp_session(
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    session_id: u32,
+    initial_config: StreamConfig,
+    mut pkt_rx: mpsc::Receiver<UdpPacket>,
     capturer_factory: CapturerFactory,
     audio_factory: AudioCapturerFactory,
     mut stop_rx: watch::Receiver<bool>,
     status: Arc<Mutex<HostStatus>>,
-) -> anyhow::Result<()> {
-    let nonce = generate_nonce();
-    let (screen_w, screen_h) = query_screen_metrics();
-    let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-Host".to_string());
+) {
+    let runtime_cfg = Arc::new(Mutex::new(initial_config));
+    let effective_quality = Arc::new(AtomicU8::new(initial_config.jpeg_quality));
+    let effective_fps = Arc::new(AtomicU8::new(initial_config.target_fps));
+    let fec_group_size = Arc::new(AtomicU8::new(0));
+    let force_keyframe = Arc::new(AtomicBool::new(true));
+    let session_stop = Arc::new(AtomicBool::new(false));
 
-    let challenge = ServerMessage::AuthChallenge {
-        protocol_version: PROTOCOL_VERSION,
-        nonce,
-        host_name,
-        screen_width: screen_w,
-        screen_height: screen_h,
-    };
-    write_message(&mut session.stream, &challenge).await?;
-
-    let auth_msg: ClientMessage = tokio::time::timeout(
-        Duration::from_secs(10),
-        read_message(&mut session.stream),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("客户端鉴权超时"))??;
-
-    let (initial_config, issued_trust_token) = match auth_msg {
-        ClientMessage::AuthResponse {
-            protocol_version,
-            auth_kind,
-            client_id,
-            client_name,
-            response,
-            initial_config,
-        } => {
-            if protocol_version != PROTOCOL_VERSION {
-                let fail = ServerMessage::AuthResult {
-                    ok: false,
-                    reason: Some(format!("协议版本不匹配 (期望 v{PROTOCOL_VERSION})")),
-                    issued_trust_token: None,
-                };
-                let _ = write_message(&mut session.stream, &fail).await;
-                return Ok(());
-            }
-
-            match auth_kind {
-                AuthKind::Password => {
-                    if !verify_auth_response(password, &nonce, &response) {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        let fail = ServerMessage::AuthResult {
-                            ok: false,
-                            reason: Some("访问密码错误".into()),
-                            issued_trust_token: None,
-                        };
-                        let _ = write_message(&mut session.stream, &fail).await;
-                        return Ok(());
-                    }
-                    let issued = if !client_id.trim().is_empty() {
-                        let tok = generate_random_hex_token(32);
-                        memory_trust
-                            .lock()
-                            .unwrap()
-                            .insert(client_id.clone(), tok.clone());
-                        if persist_trust {
-                            let mut s = AppSettings::load();
-                            s.upsert_trusted_client(&client_id, &client_name, &tok);
-                            if let Err(err) = s.save() {
-                                log::warn!("Failed to persist trusted client token: {err}");
-                            }
-                        }
-                        Some(tok)
-                    } else {
-                        None
-                    };
-                    (initial_config.sanitized(), issued)
-                }
-                AuthKind::TrustedToken { client_id: cid } => {
-                    let stored_tok = if persist_trust {
-                        AppSettings::load()
-                            .find_trusted_token(&cid)
-                            .map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                    .or_else(|| memory_trust.lock().unwrap().get(&cid).cloned());
-
-                    let valid = stored_tok
-                        .as_deref()
-                        .is_some_and(|tok| verify_auth_response(tok, &nonce, &response));
-                    if !valid {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        let fail = ServerMessage::AuthResult {
-                            ok: false,
-                            reason: Some("免密信任凭证无效或已撤销，请使用访问密码重新连接".into()),
-                            issued_trust_token: None,
-                        };
-                        let _ = write_message(&mut session.stream, &fail).await;
-                        return Ok(());
-                    }
-                    (initial_config.sanitized(), None)
-                }
-            }
-        }
-        _ => {
-            let fail = ServerMessage::AuthResult {
-                ok: false,
-                reason: Some("无效的握手消息".into()),
-                issued_trust_token: None,
-            };
-            let _ = write_message(&mut session.stream, &fail).await;
-            return Ok(());
-        }
-    };
-
-    write_message(
-        &mut session.stream,
-        &ServerMessage::AuthResult {
-            ok: true,
-            reason: None,
-            issued_trust_token,
-        },
-    )
-    .await?;
+    let (frame_tx, mut frame_rx) = watch::channel::<Option<(u32, Vec<UdpPacket>)>>(None);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<UdpPacket>(8);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<UdpPacket>(64);
 
     {
         let mut st = status.lock().unwrap();
-        st.active_client = Some(session.peer_desc.clone());
-        st.link_info = Some(session.link_info.clone());
-        st.last_error = None;
+        st.effective_quality = initial_config.jpeg_quality;
+        st.fec_group_size = 0;
     }
-    log::info!(
-        "Authenticated remote client: {} ({})",
-        session.peer_desc,
-        session.link_info.mode_label
-    );
 
-    let (mut reader, mut writer) = tokio::io::split(session.stream);
-    let stream_config = Arc::new(Mutex::new(initial_config));
-    let session_stop = Arc::new(AtomicBool::new(false));
-    let (frame_tx, mut frame_rx) = watch::channel::<Option<Arc<ServerMessage>>>(None);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<ServerMessage>(8);
-    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ServerMessage>(32);
-
-    // Spawn dedicated capture + JPEG encode thread.
     let cap_stop = Arc::clone(&session_stop);
-    let cap_cfg = Arc::clone(&stream_config);
-    let cap_status = Arc::clone(&status);
+    let cap_cfg = Arc::clone(&runtime_cfg);
+    let cap_q = Arc::clone(&effective_quality);
+    let cap_fps = Arc::clone(&effective_fps);
+    let cap_fec = Arc::clone(&fec_group_size);
+    let cap_kf = Arc::clone(&force_keyframe);
+    let cap_st = Arc::clone(&status);
     let cap_thread = std::thread::Builder::new()
-        .name("host-capture-encode".into())
+        .name("host-udp-capture".into())
         .spawn(move || {
-            run_capture_loop(cap_stop, cap_cfg, frame_tx, cap_status, capturer_factory);
-        })?;
+            run_capture_loop(
+                cap_stop,
+                session_id,
+                cap_cfg,
+                cap_q,
+                cap_fps,
+                cap_fec,
+                cap_kf,
+                frame_tx,
+                cap_st,
+                capturer_factory,
+            );
+        })
+        .ok();
 
-    // Spawn dedicated WASAPI loopback audio capture thread.
     let aud_stop = Arc::clone(&session_stop);
-    let aud_cfg = Arc::clone(&stream_config);
-    let aud_status = Arc::clone(&status);
+    let aud_cfg = Arc::clone(&runtime_cfg);
+    let aud_st = Arc::clone(&status);
     let aud_thread = std::thread::Builder::new()
-        .name("host-audio-capture".into())
+        .name("host-udp-audio".into())
         .spawn(move || {
-            run_audio_loop(aud_stop, aud_cfg, audio_tx, aud_status, audio_factory);
-        })?;
+            run_audio_loop(
+                aud_stop,
+                session_id,
+                aud_cfg,
+                audio_tx,
+                aud_st,
+                audio_factory,
+            );
+        })
+        .ok();
 
-    // Spawn network writer task giving control messages and audio priority over video frames.
+    // Priority UDP Writer + Shard Pacer task: P1 Control/Ack/Pong > P2 Audio > P3 Video Shards.
+    let writer_sock = Arc::clone(&socket);
     let writer_stop = Arc::clone(&session_stop);
     let writer_task = tokio::spawn(async move {
+        let send_pkt = |pkt: &UdpPacket| {
+            let sock = Arc::clone(&writer_sock);
+            let encoded = pkt.encode();
+            async move {
+                if let Ok(wire) = encoded {
+                    let _ = sock.send_to(&wire, peer).await;
+                }
+            }
+        };
+
         loop {
             tokio::select! {
                 biased;
-                ctrl = ctrl_rx.recv() => {
-                    match ctrl {
-                        Some(msg) => {
-                            if write_message(&mut writer, &msg).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
+                Some(ctrl) = ctrl_rx.recv() => {
+                    send_pkt(&ctrl).await;
                 }
-                aud = audio_rx.recv() => {
-                    match aud {
-                        Some(msg) => {
-                            if write_message(&mut writer, &msg).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
+                Some(aud) = audio_rx.recv() => {
+                    send_pkt(&aud).await;
                 }
                 changed = frame_rx.changed() => {
                     if changed.is_err() || writer_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let maybe_frame = frame_rx.borrow_and_update().clone();
-                    if let Some(frame_msg) = maybe_frame {
-                        if write_message(&mut writer, frame_msg.as_ref()).await.is_err() {
+                    let maybe = frame_rx.borrow_and_update().clone();
+                    let Some((frame_seq, shards)) = maybe else {
+                        continue;
+                    };
+                    let mut aborted_for_newer = false;
+                    for (idx, shard) in shards.iter().enumerate() {
+                        if writer_stop.load(Ordering::Relaxed) {
+                            aborted_for_newer = true;
                             break;
                         }
+                        // Preempt immediately for P1 control/ack/pong or P2 audio packets
+                        while let Ok(ctrl) = ctrl_rx.try_recv() {
+                            send_pkt(&ctrl).await;
+                        }
+                        while let Ok(aud) = audio_rx.try_recv() {
+                            send_pkt(&aud).await;
+                        }
+                        // Frame abandonment on sender side if a newer frame was already encoded!
+                        if frame_rx.has_changed().unwrap_or(false) {
+                            let newer = frame_rx
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|(s, _)| *s > frame_seq);
+                            if newer {
+                                aborted_for_newer = true;
+                                break;
+                            }
+                        }
+                        send_pkt(shard).await;
+                        // Gentle micro-pacing every 4 shards to smooth microbursts over Wi-Fi / Relay
+                        if (idx + 1) % 4 == 0 && idx + 1 < shards.len() {
+                            tokio::select! {
+                                biased;
+                                Some(ctrl) = ctrl_rx.recv() => send_pkt(&ctrl).await,
+                                Some(aud) = audio_rx.recv() => send_pkt(&aud).await,
+                                _ = tokio::time::sleep(Duration::from_micros(250)) => {}
+                            }
+                        }
                     }
+                    let _ = aborted_for_newer;
                 }
             }
         }
     });
 
-    // Reader & input injection loop.
     let mut injector = InputInjector::new();
     let mut privacy_curtain = PrivacyCurtain::new();
+    let mut adaptive = AdaptiveController::new(initial_config);
+    let mut input_dedup = ReliableDeduper::new();
+    let mut ctrl_dedup = ReliableDeduper::new();
+    let mut last_abs_seq = 0u32;
+    let mut last_rel_seq = 0u32;
+    let mut ctrl_out_seq = 0u32;
+    let mut last_client_activity = Instant::now();
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
+
     loop {
         tokio::select! {
             _ = stop_rx.changed() => {
@@ -482,38 +808,145 @@ async fn handle_session(
                     break;
                 }
             }
-            msg_res = read_message::<_, ClientMessage>(&mut reader) => {
-                match msg_res {
-                    Ok(ClientMessage::UpdateConfig(cfg)) => {
-                        *stream_config.lock().unwrap() = cfg.sanitized();
+            _ = idle_tick.tick() => {
+                if last_client_activity.elapsed() > Duration::from_secs(12) {
+                    log::info!("Host UDP session timed out after 12s inactivity");
+                    break;
+                }
+            }
+            maybe_pkt = pkt_rx.recv() => {
+                let Some(pkt) = maybe_pkt else {
+                    break;
+                };
+                last_client_activity = Instant::now();
+                match pkt.payload {
+                    UdpPayload::MouseAbs { nx, ny } => {
+                        if pkt.seq >= last_abs_seq || last_abs_seq.saturating_sub(pkt.seq) > 1000 {
+                            last_abs_seq = pkt.seq;
+                            injector.apply(&InputEvent::MouseMove {
+                                x: u16_to_norm(nx),
+                                y: u16_to_norm(ny),
+                            });
+                        }
                     }
-                    Ok(ClientMessage::Input(ev)) => {
-                        injector.apply(&ev);
+                    UdpPayload::MouseRel { mut deltas } => {
+                        deltas.sort_by_key(|d| d.move_seq);
+                        for entry in deltas {
+                            if entry.move_seq > last_rel_seq
+                                || last_rel_seq.saturating_sub(entry.move_seq) > 10_000
+                            {
+                                last_rel_seq = entry.move_seq;
+                                injector.apply(&InputEvent::MouseMoveRel {
+                                    dx: entry.dx as i32,
+                                    dy: entry.dy as i32,
+                                });
+                            }
+                        }
                     }
-                    Ok(ClientMessage::Ping { seq, timestamp_ms }) => {
-                        let _ = ctrl_tx.try_send(ServerMessage::Pong { seq, timestamp_ms });
+                    UdpPayload::InputReliable { event } => {
+                        let (is_new, mask) = input_dedup.accept(pkt.seq);
+                        if is_new {
+                            injector.apply(&event);
+                        }
+                        let _ = ctrl_tx.try_send(UdpPacket {
+                            flags: 0,
+                            session_id,
+                            seq: pkt.seq,
+                            payload: UdpPayload::Ack {
+                                channel: ACK_CHANNEL_INPUT,
+                                ack_seq: pkt.seq,
+                                ack_mask: mask,
+                            },
+                        });
                     }
-                    Ok(ClientMessage::SetPrivacyScreen(enable)) => {
-                        let actual = privacy_curtain.set_enabled(enable);
-                        status.lock().unwrap().privacy_screen_active = actual;
-                        let _ = ctrl_tx.try_send(ServerMessage::PrivacyScreenState(actual));
-                    }
-                    Ok(ClientMessage::LockRemoteWorkstation) => {
-                        let ok = lock_workstation();
-                        let note = if ok {
-                            "已锁定远端 Windows 工作站".to_string()
-                        } else {
-                            "锁定远端工作站失败（可能无交互会话权限）".to_string()
+                    UdpPayload::Control(cmd) => {
+                        let (is_new, mask) = ctrl_dedup.accept(pkt.seq);
+                        let ack = UdpPacket {
+                            flags: 0,
+                            session_id,
+                            seq: pkt.seq,
+                            payload: UdpPayload::Ack {
+                                channel: ACK_CHANNEL_CONTROL,
+                                ack_seq: pkt.seq,
+                                ack_mask: mask,
+                            },
                         };
-                        let _ = ctrl_tx.try_send(ServerMessage::Notice(note));
+                        let _ = ctrl_tx.try_send(ack);
+
+                        if is_new {
+                            match cmd {
+                                ControlCmd::UpdateConfig(cfg) => {
+                                    let c = cfg.sanitized();
+                                    *runtime_cfg.lock().unwrap() = c;
+                                    adaptive.update_user_config(c);
+                                    effective_quality.store(adaptive.effective_quality, Ordering::Relaxed);
+                                    effective_fps.store(adaptive.effective_fps, Ordering::Relaxed);
+                                    force_keyframe.store(true, Ordering::Release);
+                                }
+                                ControlCmd::SetPrivacyScreen(enable) => {
+                                    let actual = privacy_curtain.set_enabled(enable);
+                                    status.lock().unwrap().privacy_screen_active = actual;
+                                    ctrl_out_seq += 1;
+                                    let _ = ctrl_tx.try_send(UdpPacket {
+                                        flags: 0,
+                                        session_id,
+                                        seq: ctrl_out_seq,
+                                        payload: UdpPayload::Control(ControlCmd::PrivacyScreenState(actual)),
+                                    });
+                                }
+                                ControlCmd::LockRemoteWorkstation => {
+                                    let ok = lock_workstation();
+                                    let note = if ok {
+                                        "已锁定远端 Windows 工作站".to_string()
+                                    } else {
+                                        "锁定远端工作站失败（可能无交互会话权限）".to_string()
+                                    };
+                                    ctrl_out_seq += 1;
+                                    let _ = ctrl_tx.try_send(UdpPacket {
+                                        flags: 0,
+                                        session_id,
+                                        seq: ctrl_out_seq,
+                                        payload: UdpPayload::Control(ControlCmd::Notice(note)),
+                                    });
+                                }
+                                ControlCmd::RequestKeyframe => {
+                                    force_keyframe.store(true, Ordering::Release);
+                                }
+                                ControlCmd::Disconnect => {
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
                     }
-                    Ok(ClientMessage::Disconnect) => {
-                        break;
+                    UdpPayload::Ping { timestamp_ms } => {
+                        let _ = ctrl_tx.try_send(UdpPacket {
+                            flags: 0,
+                            session_id,
+                            seq: pkt.seq,
+                            payload: UdpPayload::Pong { timestamp_ms },
+                        });
                     }
-                    Ok(ClientMessage::AuthResponse { .. }) => {}
-                    Err(_) => {
-                        break;
+                    UdpPayload::Feedback {
+                        rtt_ms,
+                        loss_permille,
+                        need_keyframe,
+                        ..
+                    } => {
+                        adaptive.on_feedback(rtt_ms, loss_permille);
+                        effective_quality.store(adaptive.effective_quality, Ordering::Relaxed);
+                        effective_fps.store(adaptive.effective_fps, Ordering::Relaxed);
+                        fec_group_size.store(adaptive.fec_group_size, Ordering::Relaxed);
+                        {
+                            let mut st = status.lock().unwrap();
+                            st.effective_quality = adaptive.effective_quality;
+                            st.fec_group_size = adaptive.fec_group_size;
+                        }
+                        if need_keyframe {
+                            force_keyframe.store(true, Ordering::Release);
+                        }
                     }
+                    _ => {}
                 }
             }
         }
@@ -523,16 +956,24 @@ async fn handle_session(
     session_stop.store(true, Ordering::SeqCst);
     injector.release_all();
     writer_task.abort();
-    let _ = cap_thread.join();
-    let _ = aud_thread.join();
-
-    Ok(())
+    if let Some(t) = cap_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = aud_thread {
+        let _ = t.join();
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_capture_loop(
     stop: Arc<AtomicBool>,
-    stream_config: Arc<Mutex<StreamConfig>>,
-    frame_tx: watch::Sender<Option<Arc<ServerMessage>>>,
+    session_id: u32,
+    runtime_cfg: Arc<Mutex<StreamConfig>>,
+    effective_quality: Arc<AtomicU8>,
+    effective_fps: Arc<AtomicU8>,
+    fec_group_size: Arc<AtomicU8>,
+    force_keyframe: Arc<AtomicBool>,
+    frame_tx: watch::Sender<Option<(u32, Vec<UdpPacket>)>>,
     status: Arc<Mutex<HostStatus>>,
     capturer_factory: CapturerFactory,
 ) {
@@ -551,31 +992,41 @@ fn run_capture_loop(
         st.screen_size = capturer.dimensions();
     }
 
-    let mut seq = 0u64;
+    let mut frame_seq = 0u32;
     let mut window_start = Instant::now();
     let mut frames_in_window = 0u32;
     let mut bytes_in_window = 0usize;
-    let mut last_frame: Option<CapturedFrame> = None;
-    let mut last_cfg = *stream_config.lock().unwrap();
+    let mut last_raw_frame: Option<CapturedFrame> = None;
+    let mut prev_scaled_bgra: Option<(u32, u32, Vec<u8>)> = None;
+    let mut frames_since_keyframe = 0u32;
+    let mut last_scale = runtime_cfg.lock().unwrap().scale_percent;
+    let mut last_quality = effective_quality.load(Ordering::Relaxed);
 
     while !stop.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
-        let cfg = *stream_config.lock().unwrap();
-        let config_visual_changed =
-            cfg.jpeg_quality != last_cfg.jpeg_quality || cfg.scale_percent != last_cfg.scale_percent;
-        last_cfg = cfg;
-        let interval = Duration::from_secs_f64(1.0 / (cfg.target_fps.max(1) as f64));
+        let cfg = *runtime_cfg.lock().unwrap();
+        let eff_q = effective_quality.load(Ordering::Relaxed).clamp(20, 95);
+        let eff_fps = effective_fps.load(Ordering::Relaxed).clamp(5, 60);
+        let fec_gsz = fec_group_size.load(Ordering::Relaxed);
+
+        let scale_changed = cfg.scale_percent != last_scale;
+        let quality_changed = eff_q != last_quality;
+        last_scale = cfg.scale_percent;
+        last_quality = eff_q;
+
+        let interval = Duration::from_secs_f64(1.0 / (eff_fps.max(1) as f64));
         let wait_ms = interval.as_millis().clamp(10, 100) as u32;
 
-        let mut frame_to_encode: Option<CapturedFrame> = None;
+        let forced = force_keyframe.swap(false, Ordering::AcqRel) || scale_changed;
+        let mut raw_to_process: Option<CapturedFrame> = None;
         match capturer.capture(wait_ms) {
             Ok(CaptureOutcome::Frame(frame)) => {
-                last_frame = Some(frame.clone());
-                frame_to_encode = Some(frame);
+                last_raw_frame = Some(frame.clone());
+                raw_to_process = Some(frame);
             }
             Ok(CaptureOutcome::NoChange) => {
-                if config_visual_changed {
-                    frame_to_encode = last_frame.clone();
+                if forced || quality_changed {
+                    raw_to_process = last_raw_frame.clone();
                 }
             }
             Err(CaptureError::AccessDenied(msg)) => {
@@ -589,34 +1040,98 @@ fn run_capture_loop(
             }
         }
 
-        if let Some(frame) = frame_to_encode {
-            match encode_bgra_to_jpeg(
-                &frame.bgra,
-                frame.width,
-                frame.height,
-                cfg.scale_percent,
-                cfg.jpeg_quality,
-            ) {
-                Ok((ew, eh, jpeg_data)) => {
-                    seq += 1;
-                    let payload_len = jpeg_data.len();
-                    let msg = Arc::new(ServerMessage::VideoFrame {
-                        seq,
-                        capture_width: frame.width,
-                        capture_height: frame.height,
-                        encoded_width: ew,
-                        encoded_height: eh,
-                        jpeg_data,
-                    });
-                    if frame_tx.send(Some(msg)).is_err() {
-                        break;
+        if let Some(frame) = raw_to_process {
+            let (ew, eh, scaled_bgra) = if cfg.scale_percent >= 100 {
+                (frame.width, frame.height, frame.bgra)
+            } else {
+                downscale_bgra(&frame.bgra, frame.width, frame.height, cfg.scale_percent)
+            };
+
+            let prev_dims_match = prev_scaled_bgra
+                .as_ref()
+                .is_some_and(|(pw, ph, _)| *pw == ew && *ph == eh);
+
+            let dirty_opt = if !prev_dims_match || forced || frames_since_keyframe >= 120 {
+                Some((FRAME_KIND_KEYFRAME, DirtyRect { x: 0, y: 0, w: ew as u16, h: eh as u16 }))
+            } else if let Some((_, _, ref prev_buf)) = prev_scaled_bgra {
+                if let Some(rect) = compute_dirty_rect(prev_buf, &scaled_bgra, ew, eh) {
+                    let full_area = (ew as u64) * (eh as u64);
+                    if rect.area() * 100 >= full_area * 55 {
+                        Some((FRAME_KIND_KEYFRAME, DirtyRect { x: 0, y: 0, w: ew as u16, h: eh as u16 }))
+                    } else {
+                        Some((FRAME_KIND_DIRTY_RECT, rect))
                     }
-                    status.lock().unwrap().last_error = None;
-                    frames_in_window += 1;
-                    bytes_in_window += payload_len;
+                } else if quality_changed {
+                    Some((FRAME_KIND_KEYFRAME, DirtyRect { x: 0, y: 0, w: ew as u16, h: eh as u16 }))
+                } else {
+                    None
                 }
-                Err(err) => {
-                    log::warn!("JPEG encode error: {err}");
+            } else {
+                Some((FRAME_KIND_KEYFRAME, DirtyRect { x: 0, y: 0, w: ew as u16, h: eh as u16 }))
+            };
+
+            if let Some((frame_kind, rect)) = dirty_opt {
+                let jpeg_res = if frame_kind == FRAME_KIND_KEYFRAME {
+                    encode_scaled_bgra_to_jpeg(&scaled_bgra, ew, eh, eff_q)
+                } else {
+                    encode_bgra_rect_to_jpeg(&scaled_bgra, ew, eh, rect, eff_q)
+                };
+
+                match jpeg_res {
+                    Ok(jpeg_data) => {
+                        frame_seq = frame_seq.wrapping_add(1).max(1);
+                        if frame_kind == FRAME_KIND_KEYFRAME {
+                            frames_since_keyframe = 0;
+                        } else {
+                            frames_since_keyframe += 1;
+                        }
+
+                        let payload = encode_video_frame_payload(
+                            frame_kind,
+                            eff_q,
+                            frame.width,
+                            frame.height,
+                            ew,
+                            eh,
+                            rect.x,
+                            rect.y,
+                            rect.w,
+                            rect.h,
+                            &jpeg_data,
+                        );
+                        let shard_tuples = split_video_shards_with_fec(
+                            &payload,
+                            UDP_VIDEO_SHARD_PAYLOAD,
+                            fec_gsz,
+                        );
+                        let wire_bytes: usize = shard_tuples.iter().map(|t| t.4.len() + 18).sum();
+                        let shards: Vec<UdpPacket> = shard_tuples
+                            .into_iter()
+                            .map(|(shard_idx, data_shards, parity_shards, gsz, data)| UdpPacket {
+                                flags: 0,
+                                session_id,
+                                seq: frame_seq,
+                                payload: UdpPayload::VideoShard {
+                                    shard_idx,
+                                    data_shards,
+                                    parity_shards,
+                                    fec_group_size: gsz,
+                                    data,
+                                },
+                            })
+                            .collect();
+
+                        if frame_tx.send(Some((frame_seq, shards))).is_err() {
+                            break;
+                        }
+                        prev_scaled_bgra = Some((ew, eh, scaled_bgra));
+                        status.lock().unwrap().last_error = None;
+                        frames_in_window += 1;
+                        bytes_in_window += wire_bytes;
+                    }
+                    Err(err) => {
+                        log::warn!("JPEG encode error: {err}");
+                    }
                 }
             }
         }
@@ -643,8 +1158,9 @@ fn run_capture_loop(
 
 fn run_audio_loop(
     stop: Arc<AtomicBool>,
-    stream_config: Arc<Mutex<StreamConfig>>,
-    audio_tx: mpsc::Sender<ServerMessage>,
+    session_id: u32,
+    runtime_cfg: Arc<Mutex<StreamConfig>>,
+    audio_tx: mpsc::Sender<UdpPacket>,
     status: Arc<Mutex<HostStatus>>,
     audio_factory: AudioCapturerFactory,
 ) {
@@ -658,12 +1174,12 @@ fn run_audio_loop(
     };
 
     status.lock().unwrap().audio_active = true;
-    let mut seq = 0u64;
+    let mut seq = 0u32;
     let mut win_start = Instant::now();
     let mut bytes_in_win = 0usize;
 
     while !stop.load(Ordering::Relaxed) {
-        let enabled = stream_config.lock().unwrap().audio_enabled;
+        let enabled = runtime_cfg.lock().unwrap().audio_enabled;
         if !enabled {
             std::thread::sleep(Duration::from_millis(50));
             if win_start.elapsed() >= Duration::from_secs(1) {
@@ -676,15 +1192,28 @@ fn run_audio_loop(
 
         match capturer.capture_chunk(20) {
             Ok(Some(chunk)) => {
-                seq += 1;
-                let byte_len = chunk.pcm_i16_le.len();
-                let msg = ServerMessage::AudioFrame {
+                if is_near_silent_pcm_i16_le(&chunk.pcm_i16_le) {
+                    continue;
+                }
+                let (adpcm, sample_frames) = encode_stereo_i16_to_adpcm(&chunk.pcm_i16_le);
+                if adpcm.is_empty() {
+                    continue;
+                }
+                seq = seq.wrapping_add(1).max(1);
+                let byte_len = adpcm.len();
+                let pkt = UdpPacket {
+                    flags: 0,
+                    session_id,
                     seq,
-                    sample_rate: chunk.sample_rate,
-                    channels: chunk.channels,
-                    pcm_i16_le: chunk.pcm_i16_le,
+                    payload: UdpPayload::AudioPacket {
+                        sample_rate: chunk.sample_rate,
+                        channels: chunk.channels.min(u8::MAX as u16) as u8,
+                        codec: AUDIO_CODEC_ADPCM,
+                        sample_frames,
+                        payload: adpcm,
+                    },
                 };
-                match audio_tx.try_send(msg) {
+                match audio_tx.try_send(pkt) {
                     Ok(()) => {
                         bytes_in_win += byte_len;
                     }
@@ -707,6 +1236,12 @@ fn run_audio_loop(
             win_start = Instant::now();
         }
     }
+}
+
+fn rand_session_id() -> u32 {
+    let mut buf = [0u8; 4];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut buf);
+    u32::from_le_bytes(buf).max(1)
 }
 
 #[cfg(windows)]

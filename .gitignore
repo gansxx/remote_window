@@ -13,6 +13,11 @@
 *.apk
 *.aab
 
+# WinUI 3 (.NET 8) build outputs
+/winui/**/bin/
+/winui/**/obj/
+/winui/.vs/
+
 # Secrets & keystores (never commit)
 *.keystore
 *.jks

@@ -28,6 +28,7 @@ impl InputInjector {
     pub fn apply(&mut self, event: &InputEvent) {
         match event {
             InputEvent::MouseMove { x, y } => self.send_mouse_move(*x, *y),
+            InputEvent::MouseMoveRel { dx, dy } => self.send_mouse_move_rel(*dx, *dy),
             InputEvent::MouseButton { button, pressed } => {
                 if *pressed {
                     self.pressed_mouse.insert(*button);
@@ -92,6 +93,35 @@ impl InputInjector {
 
     #[cfg(not(windows))]
     fn send_mouse_move(&self, _x: f32, _y: f32) {}
+
+    #[cfg(windows)]
+    fn send_mouse_move_rel(&self, dx: i32, dy: i32) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+        };
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn send_mouse_move_rel(&self, _dx: i32, _dy: i32) {}
 
     #[cfg(windows)]
     fn send_mouse_button(&self, button: MouseBtn, pressed: bool) {
@@ -320,6 +350,93 @@ pub fn egui_key_to_vk(key: egui::Key) -> Option<u16> {
         _ => return None,
     };
     Some(vk)
+}
+
+/// Confines and hides the local OS cursor during fullscreen relative mouse mode
+/// for the fallback `egui` viewer, reading raw relative movement via Win32 center-warp.
+#[derive(Default)]
+pub struct FallbackCursorLock {
+    active: bool,
+}
+
+impl FallbackCursorLock {
+    pub fn set_locked(&mut self, lock: bool) {
+        if self.active == lock {
+            return;
+        }
+        self.active = lock;
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::Foundation::{POINT, RECT};
+            use windows::Win32::Graphics::Gdi::ClientToScreen;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                ClipCursor, GetClientRect, GetForegroundWindow, SetCursorPos, ShowCursor,
+            };
+            if lock {
+                let hwnd = GetForegroundWindow();
+                let mut rc = RECT::default();
+                if !hwnd.0.is_null() && GetClientRect(hwnd, &mut rc).is_ok() {
+                    let mut tl = POINT { x: rc.left, y: rc.top };
+                    let mut br = POINT { x: rc.right, y: rc.bottom };
+                    let _ = ClientToScreen(hwnd, &mut tl);
+                    let _ = ClientToScreen(hwnd, &mut br);
+                    let clip = RECT {
+                        left: tl.x,
+                        top: tl.y,
+                        right: br.x,
+                        bottom: br.y,
+                    };
+                    let _ = ClipCursor(Some(&clip));
+                    let _ = SetCursorPos((tl.x + br.x) / 2, (tl.y + br.y) / 2);
+                }
+                while ShowCursor(false) >= 0 {}
+            } else {
+                let _ = ClipCursor(None);
+                while ShowCursor(true) < 0 {}
+            }
+        }
+    }
+
+    pub fn poll_relative_delta(&mut self) -> (i32, i32) {
+        if !self.active {
+            return (0, 0);
+        }
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::Foundation::{POINT, RECT};
+            use windows::Win32::Graphics::Gdi::ClientToScreen;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetClientRect, GetCursorPos, GetForegroundWindow, SetCursorPos,
+            };
+            let hwnd = GetForegroundWindow();
+            let mut rc = RECT::default();
+            if hwnd.0.is_null() || GetClientRect(hwnd, &mut rc).is_err() {
+                return (0, 0);
+            }
+            let mut tl = POINT { x: rc.left, y: rc.top };
+            let mut br = POINT { x: rc.right, y: rc.bottom };
+            let _ = ClientToScreen(hwnd, &mut tl);
+            let _ = ClientToScreen(hwnd, &mut br);
+            let cx = (tl.x + br.x) / 2;
+            let cy = (tl.y + br.y) / 2;
+            let mut cur = POINT::default();
+            if GetCursorPos(&mut cur).is_ok() {
+                let dx = cur.x - cx;
+                let dy = cur.y - cy;
+                if dx != 0 || dy != 0 {
+                    let _ = SetCursorPos(cx, cy);
+                }
+                return (dx, dy);
+            }
+        }
+        (0, 0)
+    }
+}
+
+impl Drop for FallbackCursorLock {
+    fn drop(&mut self) {
+        self.set_locked(false);
+    }
 }
 
 #[cfg(test)]
