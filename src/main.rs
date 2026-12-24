@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use remote_window::auth::generate_access_password;
 use remote_window::capture::init_dpi_awareness;
 use remote_window::host::{HostConfig, HostHandle};
@@ -20,6 +21,15 @@ Remote Window - Windows 远程桌面控制工具
   --password <PW>      访问密码（未指定时自动生成 6 位随机密码）
 "
     );
+}
+
+fn load_window_icon() -> egui::IconData {
+    let rgba = include_bytes!("../assets/app_icon_64.rgba").to_vec();
+    egui::IconData {
+        rgba,
+        width: 64,
+        height: 64,
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -78,7 +88,8 @@ fn main() -> anyhow::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([840.0, 560.0]),
+            .with_min_inner_size([840.0, 560.0])
+            .with_icon(Arc::new(load_window_icon())),
         ..Default::default()
     };
 

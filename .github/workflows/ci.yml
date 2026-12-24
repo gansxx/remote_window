@@ -1,0 +1,133 @@
+name: CI Build & Test
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-assets:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify icon assets
+        run: |
+          for f in \
+            assets/app_icon.ico \
+            assets/app_icon.png \
+            assets/app_icon_64.rgba \
+            winui/RemoteWindow.WinUI/Assets/app_icon.ico \
+            winui/RemoteWindow.WinUI/Assets/app_icon.png; do
+            if [ ! -s "$f" ]; then
+              echo "Missing or empty icon asset: $f"
+              exit 1
+            fi
+          done
+          RGBA_SIZE=$(wc -c < assets/app_icon_64.rgba | tr -d ' ')
+          if [ "$RGBA_SIZE" -ne 16384 ]; then
+            echo "Expected assets/app_icon_64.rgba to be 16384 bytes (64x64 RGBA), got $RGBA_SIZE"
+            exit 1
+          fi
+          echo "All icon assets verified (app_icon_64.rgba = ${RGBA_SIZE} bytes)."
+
+      - name: Dry-run version bump script
+        run: node scripts/bump-version.mjs --dry-run
+
+  windows-ci:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup .NET 8 SDK (WinUI 3)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run Rust unit & E2E tests
+        run: cargo test --locked
+
+      - name: Build Windows Release DLL & EXE
+        run: cargo build --release --locked
+
+      - name: Publish WinUI 3 Desktop Frontend
+        run: |
+          dotnet publish winui/RemoteWindow.WinUI/RemoteWindow.WinUI.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true -o publish-winui
+
+      - name: Verify embedded Windows icons & WinUI icon assets
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class IconCheck {
+              [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+              public static extern uint ExtractIconEx(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
+          }
+          "@
+          foreach ($exe in @("target\release\remote_window.exe", "publish-winui\RemoteWindow.WinUI.exe")) {
+              if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
+              $count = [IconCheck]::ExtractIconEx((Resolve-Path $exe).Path, -1, $null, $null, 0)
+              Write-Host "$exe icon count: $count"
+              if ($count -lt 1) { throw "No embedded Win32 icon found in $exe" }
+          }
+          foreach ($asset in @("publish-winui\Assets\app_icon.ico", "publish-winui\Assets\app_icon.png")) {
+              if (-not (Test-Path $asset)) { throw "Missing WinUI asset: $asset" }
+          }
+          Write-Host "All Windows embedded icons and WinUI assets verified."
+
+  android-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17 (Android toolchain)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Java 21 (Gradle runtime)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK and Build Tools
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Run Android Unit Tests & Debug Build
+        run: gradle -p android :app:testDebugUnitTest :app:assembleDebug --no-daemon

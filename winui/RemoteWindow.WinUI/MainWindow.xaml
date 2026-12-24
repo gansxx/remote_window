@@ -19,6 +19,7 @@
 
             <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="14,0,140,0" Background="Transparent">
                 <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <Image x:Name="TitleBarIcon" Width="20" Height="20" VerticalAlignment="Center" />
                     <TextBlock Text="Remote Window" FontWeight="SemiBold" FontSize="14" Foreground="#60A5FA" />
                     <TextBlock Text="UDP v4 · WinUI 3" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" />
                     <Border x:Name="HostLiveBadge" Visibility="Collapsed" Background="#164130" CornerRadius="10" Padding="10,2">

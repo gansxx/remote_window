@@ -1,9 +1,11 @@
 using System;
+using System.IO;
 using System.Linq;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media.Imaging;
 using RemoteWindow.WinUI.Native;
 using RemoteWindow.WinUI.Pages;
 using WinRT.Interop;
@@ -39,6 +41,17 @@ public sealed partial class MainWindow : Window
         if (_appWindow != null)
         {
             _appWindow.Resize(new Windows.Graphics.SizeInt32(1180, 760));
+            var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app_icon.ico");
+            if (File.Exists(icoPath))
+            {
+                _appWindow.SetIcon(icoPath);
+            }
+        }
+
+        var pngPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app_icon.png");
+        if (File.Exists(pngPath))
+        {
+            TitleBarIcon.Source = new BitmapImage(new Uri(pngPath));
         }
 
         ExtendsContentIntoTitleBar = true;

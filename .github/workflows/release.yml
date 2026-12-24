@@ -58,6 +58,28 @@ jobs:
         run: |
           dotnet publish winui/RemoteWindow.WinUI/RemoteWindow.WinUI.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true -o publish-winui
 
+      - name: Verify embedded Windows icons & WinUI icon assets
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class IconCheck {
+              [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+              public static extern uint ExtractIconEx(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
+          }
+          "@
+          foreach ($exe in @("target\release\remote_window.exe", "publish-winui\RemoteWindow.WinUI.exe")) {
+              if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
+              $count = [IconCheck]::ExtractIconEx((Resolve-Path $exe).Path, -1, $null, $null, 0)
+              Write-Host "$exe icon count: $count"
+              if ($count -lt 1) { throw "No embedded Win32 icon found in $exe" }
+          }
+          foreach ($asset in @("publish-winui\Assets\app_icon.ico", "publish-winui\Assets\app_icon.png")) {
+              if (-not (Test-Path $asset)) { throw "Missing WinUI asset: $asset" }
+          }
+          Write-Host "All Windows embedded icons and WinUI assets verified."
+
       - name: Stage Windows Release Assets
         shell: pwsh
         run: |
@@ -65,6 +87,7 @@ jobs:
           $ver = "${{ needs.version.outputs.version }}"
           Copy-Item "target\release\remote_window.exe" "release-assets\remote_window-v$ver-windows-x86_64.exe"
           Copy-Item "target\release\remote_window.dll" "publish-winui\remote_window.dll" -Force
+          Copy-Item "scripts\create-desktop-shortcut.ps1" "publish-winui\create-desktop-shortcut.ps1" -Force
           Compress-Archive -Path "publish-winui\*" -DestinationPath "release-assets\remote_window-v$ver-winui-x64.zip" -Force
 
       - name: Upload Windows artifact
