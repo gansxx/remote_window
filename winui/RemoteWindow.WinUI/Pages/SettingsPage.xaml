@@ -33,6 +33,7 @@
                     <TextBlock Text="控制端媒体与日志选项" FontSize="16" FontWeight="SemiBold" />
                     <CheckBox x:Name="AudioCheck" Content="连接远程桌面时默认开启声音传输 (4:1 IMA-ADPCM)" />
                     <CheckBox x:Name="LoggingCheck" Content="启用会话统计日志（记录平均 FPS、丢包率、传输速率与收发总字节数）" />
+                    <CheckBox x:Name="MinimizeToTrayCheck" Content="关闭窗口时最小化到系统托盘（保持后台远端访问）" />
 
                     <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,6,0,0">
                         <Button Content="保存设置" Style="{StaticResource AccentButtonStyle}" MinWidth="120" Click="Save_Click" />

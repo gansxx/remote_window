@@ -69,7 +69,7 @@ jobs:
         run: |
           dotnet publish winui/RemoteWindow.WinUI/RemoteWindow.WinUI.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true -o publish-winui
 
-      - name: Verify embedded Windows icons & WinUI icon assets
+      - name: Verify embedded Windows icons, GUI subsystem & WinUI assets
         shell: pwsh
         run: |
           Add-Type -TypeDefinition @"
@@ -82,14 +82,20 @@ jobs:
           "@
           foreach ($exe in @("target\release\remote_window.exe", "publish-winui\RemoteWindow.WinUI.exe")) {
               if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
-              $count = [IconCheck]::ExtractIconEx((Resolve-Path $exe).Path, -1, $null, $null, 0)
+              $resolved = (Resolve-Path $exe).Path
+              $count = [IconCheck]::ExtractIconEx($resolved, -1, $null, $null, 0)
               Write-Host "$exe icon count: $count"
               if ($count -lt 1) { throw "No embedded Win32 icon found in $exe" }
+              $bytes = [System.IO.File]::ReadAllBytes($resolved)
+              $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+              $subsystem = [System.BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
+              Write-Host "$exe PE subsystem: $subsystem (expected 2 = WINDOWS_GUI)"
+              if ($subsystem -ne 2) { throw "Expected WINDOWS_GUI subsystem (2) for $exe, got $subsystem" }
           }
           foreach ($asset in @("publish-winui\Assets\app_icon.ico", "publish-winui\Assets\app_icon.png")) {
               if (-not (Test-Path $asset)) { throw "Missing WinUI asset: $asset" }
           }
-          Write-Host "All Windows embedded icons and WinUI assets verified."
+          Write-Host "All Windows embedded icons, GUI subsystem checks, and WinUI assets verified."
 
   android-ci:
     runs-on: ubuntu-latest

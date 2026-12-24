@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use std::sync::Arc;
 use remote_window::auth::generate_access_password;
 use remote_window::capture::init_dpi_awareness;
@@ -32,17 +34,35 @@ fn load_window_icon() -> egui::IconData {
     }
 }
 
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_help = args.iter().any(|a| a == "--help" || a == "-h");
+    let headless_host = args.iter().any(|a| a == "--host");
+
+    #[cfg(windows)]
+    if is_help || headless_host {
+        attach_parent_console();
+    }
+
     init_dpi_awareness();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if is_help {
         print_help();
         return Ok(());
     }
 
-    let headless_host = args.iter().any(|a| a == "--host");
     let mut port = DEFAULT_PORT;
     let mut password: Option<String> = None;
 

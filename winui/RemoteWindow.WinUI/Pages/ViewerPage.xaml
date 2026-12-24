@@ -82,6 +82,7 @@
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
                         <Button x:Name="HideBarBtn" Content="收起管理栏" Visibility="Collapsed" Click="HideBar_Click" />
+                        <Button x:Name="MinimizeBtn" Content="最小化" Click="Minimize_Click" />
                         <Button x:Name="FullscreenBtn" Content="全屏 (F11)" Click="Fullscreen_Click" />
                         <Button Content="断开" Background="#B91C1C" Foreground="White" Click="Disconnect_Click" />
                     </StackPanel>

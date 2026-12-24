@@ -226,6 +226,7 @@ public sealed class AppSettingsDto
     [JsonPropertyName("host_password")] public string HostPassword { get; set; } = "";
     [JsonPropertyName("audio_enabled")] public bool AudioEnabled { get; set; } = true;
     [JsonPropertyName("session_logging_enabled")] public bool SessionLoggingEnabled { get; set; } = true;
+    [JsonPropertyName("minimize_to_tray_on_close")] public bool MinimizeToTrayOnClose { get; set; } = true;
     [JsonPropertyName("client_id")] public string ClientId { get; set; } = "";
     [JsonPropertyName("devices")] public List<DeviceEntryDto> Devices { get; set; } = new();
     [JsonPropertyName("trusted_clients")] public List<TrustedClientDto> TrustedClients { get; set; } = new();

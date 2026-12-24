@@ -24,6 +24,7 @@ public sealed partial class SettingsPage : Page
         HostPwBox.Text = _settings.HostPassword;
         AudioCheck.IsChecked = _settings.AudioEnabled;
         LoggingCheck.IsChecked = _settings.SessionLoggingEnabled;
+        MinimizeToTrayCheck.IsChecked = _settings.MinimizeToTrayOnClose;
         RefreshTrustList();
     }
 
@@ -59,6 +60,7 @@ public sealed partial class SettingsPage : Page
         _settings.HostPassword = HostPwBox.Text;
         _settings.AudioEnabled = AudioCheck.IsChecked == true;
         _settings.SessionLoggingEnabled = LoggingCheck.IsChecked == true;
+        _settings.MinimizeToTrayOnClose = MinimizeToTrayCheck.IsChecked == true;
 
         if (RustCore.SaveSettings(_settings))
         {

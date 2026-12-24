@@ -223,6 +223,9 @@ impl eframe::App for RemoteDesktopApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("最小化").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
                         if let Some(h) = &self.host {
                             let st = h.status();
                             if st.running {

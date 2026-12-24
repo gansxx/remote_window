@@ -225,6 +225,16 @@ pub fn render_viewer(
                                 ));
                             }
 
+                            if ui.button("最小化").clicked() {
+                                viewer.cursor_lock.set_locked(false);
+                                if viewer.is_fullscreen {
+                                    viewer.is_fullscreen = false;
+                                    viewer.fullscreen_bar_visible = false;
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                }
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+
                             if viewer.is_fullscreen {
                                 if ui.button("隐藏栏 (Ctrl+Alt+Shift+M)").clicked() {
                                     viewer.fullscreen_bar_visible = false;

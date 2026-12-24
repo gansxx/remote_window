@@ -412,6 +412,20 @@ public sealed partial class ViewerPage : Page
         UpdateToolbarAndCaptureState();
     }
 
+    private void Minimize_Click(object sender, RoutedEventArgs e)
+    {
+        _mouseController?.SetCaptureEnabled(false);
+        RustCore.rw_client_release_all_keys();
+        if (_isFullscreen)
+        {
+            _isFullscreen = false;
+            _fullscreenBarPinned = false;
+            _hoverRevealed = false;
+        }
+        MainWindow.Current?.MinimizeWindow();
+        UpdateToolbarAndCaptureState();
+    }
+
     private void Fullscreen_Click(object sender, RoutedEventArgs e) => ToggleFullscreen();
 
     private void Privacy_Click(object sender, RoutedEventArgs e)

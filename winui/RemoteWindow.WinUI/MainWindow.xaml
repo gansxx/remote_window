@@ -58,6 +58,13 @@
                     </NavigationViewItem>
                 </NavigationView.MenuItems>
 
+                <NavigationView.PaneFooter>
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,10,0">
+                        <Button x:Name="MinimizeBtn" Content="最小化" Padding="10,4" FontSize="12" Click="Minimize_Click" />
+                        <Button x:Name="MinimizeToTrayBtn" Content="最小化到托盘" Padding="10,4" FontSize="12" Click="MinimizeToTray_Click" />
+                    </StackPanel>
+                </NavigationView.PaneFooter>
+
                 <Frame x:Name="ContentFrame" Padding="18,10,18,18" />
             </NavigationView>
         </Grid>

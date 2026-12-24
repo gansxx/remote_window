@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -24,9 +25,21 @@ public sealed record ConnectArgs(
 
 public sealed partial class MainWindow : Window
 {
+    private const int SW_HIDE = 0;
+    private const int SW_MINIMIZE = 6;
+    private const int SW_RESTORE = 9;
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
     public static new MainWindow? Current { get; private set; }
 
     private readonly DispatcherTimer _hostBadgeTimer;
+    private readonly SystemTrayController? _trayController;
+    private bool _forceExit;
     public IntPtr Hwnd { get; }
     private AppWindow? _appWindow;
 
@@ -38,14 +51,15 @@ public sealed partial class MainWindow : Window
         Hwnd = WindowNative.GetWindowHandle(this);
         var winId = Win32Interop.GetWindowIdFromWindow(Hwnd);
         _appWindow = AppWindow.GetFromWindowId(winId);
+        var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app_icon.ico");
         if (_appWindow != null)
         {
             _appWindow.Resize(new Windows.Graphics.SizeInt32(1180, 760));
-            var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app_icon.ico");
             if (File.Exists(icoPath))
             {
                 _appWindow.SetIcon(icoPath);
             }
+            _appWindow.Closing += AppWindow_Closing;
         }
 
         var pngPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app_icon.png");
@@ -53,6 +67,18 @@ public sealed partial class MainWindow : Window
         {
             TitleBarIcon.Source = new BitmapImage(new Uri(pngPath));
         }
+
+        _trayController = new SystemTrayController(Hwnd, File.Exists(icoPath) ? icoPath : null, "Remote Window — 远程桌面控制")
+        {
+            RestoreRequested = () => DispatcherQueue.TryEnqueue(RestoreFromTray),
+            ExitRequested = () => DispatcherQueue.TryEnqueue(ExitApplication),
+        };
+
+        Closed += (_, _) =>
+        {
+            _hostBadgeTimer.Stop();
+            _trayController?.Dispose();
+        };
 
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
@@ -71,6 +97,70 @@ public sealed partial class MainWindow : Window
         NavView.SelectedItem = NavView.MenuItems[0];
     }
 
+    private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_forceExit) return;
+        if (RustCore.GetSettings().MinimizeToTrayOnClose)
+        {
+            args.Cancel = true;
+            HideToTray();
+        }
+    }
+
+    public void MinimizeWindow()
+    {
+        if (_appWindow?.Presenter.Kind == AppWindowPresenterKind.FullScreen)
+        {
+            SetFullscreen(false);
+        }
+
+        if (_appWindow?.Presenter is OverlappedPresenter op)
+        {
+            op.Minimize();
+        }
+        else
+        {
+            ShowWindow(Hwnd, SW_MINIMIZE);
+        }
+    }
+
+    public void HideToTray()
+    {
+        if (_appWindow?.Presenter.Kind == AppWindowPresenterKind.FullScreen)
+        {
+            SetFullscreen(false);
+        }
+
+        if (_appWindow != null)
+        {
+            _appWindow.Hide();
+        }
+        else
+        {
+            ShowWindow(Hwnd, SW_HIDE);
+        }
+    }
+
+    public void RestoreFromTray()
+    {
+        _appWindow?.Show();
+        ShowWindow(Hwnd, SW_RESTORE);
+        Activate();
+        SetForegroundWindow(Hwnd);
+    }
+
+    public void ExitApplication()
+    {
+        _forceExit = true;
+        _hostBadgeTimer.Stop();
+        _trayController?.Dispose();
+        Close();
+    }
+
+    private void Minimize_Click(object sender, RoutedEventArgs e) => MinimizeWindow();
+
+    private void MinimizeToTray_Click(object sender, RoutedEventArgs e) => HideToTray();
+
     public void UpdateHostBadge()
     {
         var st = RustCore.GetHostStatus();
@@ -80,10 +170,14 @@ public sealed partial class MainWindow : Window
             HostLiveText.Text = string.IsNullOrWhiteSpace(st.ListeningAddr)
                 ? "● UDP 共享中"
                 : $"● UDP 共享中 ({st.ListeningAddr})";
+            _trayController?.UpdateTooltip(string.IsNullOrWhiteSpace(st.ListeningAddr)
+                ? "Remote Window — UDP 共享中"
+                : $"Remote Window — UDP 共享中 ({st.ListeningAddr})");
         }
         else
         {
             HostLiveBadge.Visibility = Visibility.Collapsed;
+            _trayController?.UpdateTooltip("Remote Window — 远程桌面控制");
         }
     }
 
