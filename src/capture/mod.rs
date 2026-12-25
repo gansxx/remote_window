@@ -1,3 +1,6 @@
+use crate::diagnostics;
+use std::time::{Duration, Instant};
+
 pub mod dxgi;
 pub mod gdi;
 
@@ -45,6 +48,9 @@ pub trait ScreenCapturer: Send {
     fn capture(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, CaptureError>;
     fn dimensions(&self) -> (u32, u32);
     fn engine(&self) -> CaptureEngine;
+    fn capture_stats(&self) -> (u64, u64) {
+        (0, 0)
+    }
 }
 
 /// Initializes Per-Monitor DPI Awareness v2 on Windows so screen capture and
@@ -66,10 +72,15 @@ pub struct AutoCapturer {
     inner: Box<dyn ScreenCapturer>,
     has_sent_first_frame: bool,
     consecutive_recreates: u32,
+    last_dxgi_retry: Option<Instant>,
+    pub dxgi_recreate_count: u64,
+    pub gdi_fallback_count: u64,
 }
 
 impl AutoCapturer {
     pub fn new() -> Result<Self, CaptureError> {
+        let mut gdi_fallback_count = 0u64;
+        let mut last_dxgi_retry = None;
         let inner: Box<dyn ScreenCapturer> = match dxgi::DxgiCapturer::new() {
             Ok(dxgi) => {
                 log::info!(
@@ -82,6 +93,15 @@ impl AutoCapturer {
             Err(err) => {
                 log::warn!("DXGI capture unavailable ({err}), falling back to GDI");
                 let gdi = gdi::GdiCapturer::new()?;
+                gdi_fallback_count = 1;
+                last_dxgi_retry = Some(Instant::now());
+                diagnostics::record_event(
+                    "capture",
+                    "warn",
+                    "capture_engine_switch",
+                    format!("DXGI unavailable at startup, fell back to GDI: {err}"),
+                    serde_json::json!({ "from": "none", "to": "gdi" }),
+                );
                 log::info!(
                     "Screen capture initialized with GDI fallback ({}x{})",
                     gdi.dimensions().0,
@@ -94,6 +114,9 @@ impl AutoCapturer {
             inner,
             has_sent_first_frame: false,
             consecutive_recreates: 0,
+            last_dxgi_retry,
+            dxgi_recreate_count: 0,
+            gdi_fallback_count,
         })
     }
 
@@ -106,6 +129,32 @@ impl AutoCapturer {
     }
 
     pub fn capture(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, CaptureError> {
+        // Periodically attempt to recover DXGI when running on GDI fallback.
+        if self.inner.engine() == CaptureEngine::GdiFallback {
+            let should_retry = self
+                .last_dxgi_retry
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+            if should_retry {
+                self.last_dxgi_retry = Some(Instant::now());
+                if let Ok(dxgi) = dxgi::DxgiCapturer::new() {
+                    self.dxgi_recreate_count += 1;
+                    self.inner = Box::new(dxgi);
+                    self.consecutive_recreates = 0;
+                    diagnostics::record_event(
+                        "capture",
+                        "info",
+                        "capture_engine_switch",
+                        "Recovered from GDI fallback back to DXGI Desktop Duplication",
+                        serde_json::json!({
+                            "from": "gdi",
+                            "to": "dxgi",
+                            "dxgi_recreate_count": self.dxgi_recreate_count,
+                        }),
+                    );
+                }
+            }
+        }
+
         match self.inner.capture(timeout_ms) {
             Ok(CaptureOutcome::Frame(frame)) => {
                 self.has_sent_first_frame = true;
@@ -133,11 +182,37 @@ impl AutoCapturer {
                 );
                 if self.inner.engine() == CaptureEngine::Dxgi && self.consecutive_recreates <= 2 {
                     if let Ok(dxgi) = dxgi::DxgiCapturer::new() {
+                        self.dxgi_recreate_count += 1;
+                        diagnostics::record_event(
+                            "capture",
+                            "warn",
+                            "capture_engine_switch",
+                            format!("DXGI recreated (attempt {}): {reason}", self.consecutive_recreates),
+                            serde_json::json!({
+                                "from": "dxgi",
+                                "to": "dxgi_recreate",
+                                "attempt": self.consecutive_recreates,
+                                "dxgi_recreate_count": self.dxgi_recreate_count,
+                            }),
+                        );
                         self.inner = Box::new(dxgi);
                         return self.inner.capture(timeout_ms);
                     }
                 }
                 let gdi = gdi::GdiCapturer::new()?;
+                self.gdi_fallback_count += 1;
+                self.last_dxgi_retry = Some(Instant::now());
+                diagnostics::record_event(
+                    "capture",
+                    "warn",
+                    "capture_engine_switch",
+                    format!("Falling back to GDI after DXGI recreate failure: {reason}"),
+                    serde_json::json!({
+                        "from": "dxgi",
+                        "to": "gdi",
+                        "gdi_fallback_count": self.gdi_fallback_count,
+                    }),
+                );
                 self.inner = Box::new(gdi);
                 self.consecutive_recreates = 0;
                 self.inner.capture(timeout_ms)
@@ -146,6 +221,19 @@ impl AutoCapturer {
                 if self.inner.engine() == CaptureEngine::Dxgi {
                     log::warn!("DXGI access denied ({msg}), trying GDI fallback");
                     let gdi = gdi::GdiCapturer::new()?;
+                    self.gdi_fallback_count += 1;
+                    self.last_dxgi_retry = Some(Instant::now());
+                    diagnostics::record_event(
+                        "capture",
+                        "warn",
+                        "capture_engine_switch",
+                        format!("DXGI access denied, falling back to GDI: {msg}"),
+                        serde_json::json!({
+                            "from": "dxgi",
+                            "to": "gdi",
+                            "gdi_fallback_count": self.gdi_fallback_count,
+                        }),
+                    );
                     self.inner = Box::new(gdi);
                     self.inner.capture(timeout_ms)
                 } else {
@@ -156,6 +244,19 @@ impl AutoCapturer {
                 if self.inner.engine() == CaptureEngine::Dxgi {
                     log::warn!("DXGI fatal error ({err}), switching to GDI fallback");
                     let gdi = gdi::GdiCapturer::new()?;
+                    self.gdi_fallback_count += 1;
+                    self.last_dxgi_retry = Some(Instant::now());
+                    diagnostics::record_event(
+                        "capture",
+                        "error",
+                        "capture_engine_switch",
+                        format!("DXGI fatal error, falling back to GDI: {err}"),
+                        serde_json::json!({
+                            "from": "dxgi",
+                            "to": "gdi",
+                            "gdi_fallback_count": self.gdi_fallback_count,
+                        }),
+                    );
                     self.inner = Box::new(gdi);
                     self.inner.capture(timeout_ms)
                 } else {
@@ -177,6 +278,10 @@ impl ScreenCapturer for AutoCapturer {
 
     fn engine(&self) -> CaptureEngine {
         AutoCapturer::engine(self)
+    }
+
+    fn capture_stats(&self) -> (u64, u64) {
+        (self.dxgi_recreate_count, self.gdi_fallback_count)
     }
 }
 

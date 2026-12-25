@@ -547,14 +547,14 @@ fn handle_remote_input(
             egui::Event::Key {
                 key,
                 pressed,
-                repeat,
+                repeat: _,
                 modifiers: ev_mod,
                 ..
             } => {
                 let is_shortcut = key == egui::Key::F11
                     || ((ev_mod.ctrl && ev_mod.alt && ev_mod.shift)
                         && matches!(key, egui::Key::M | egui::Key::Z));
-                if is_shortcut || (repeat && pressed) {
+                if is_shortcut {
                     continue;
                 }
                 if let Some(vk) = egui_key_to_vk(key) {

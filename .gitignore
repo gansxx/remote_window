@@ -23,5 +23,12 @@
 *.jks
 *.env
 
-# Local agent hooks / scratch
-/.agents/
+# Local agent hooks / scratch (keep project-level skills tracked in git)
+/.agents/*
+!/.agents/skills/
+!/.agents/skills/**
+
+# Flutter local/ephemeral outputs
+/flutter_app/android/local.properties
+/flutter_app/android/.gradle/
+/flutter_app/windows/flutter/ephemeral/

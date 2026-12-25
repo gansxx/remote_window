@@ -1,4 +1,4 @@
-name: Release Windows EXE & Android APK
+name: Release Flutter Windows & Android APK
 
 on:
   push:
@@ -40,12 +40,13 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Setup .NET 8 SDK (WinUI 3)
-        uses: actions/setup-dotnet@v4
+      - name: Setup Flutter stable
+        uses: subosito/flutter-action@v2
         with:
-          dotnet-version: "8.0.x"
+          channel: stable
+          cache: true
 
-      - name: Patch Cargo & WinUI version in workspace
+      - name: Patch versions in workspace
         run: node scripts/bump-version.mjs --set-version "${{ needs.version.outputs.version }}" --apply
 
       - name: Run Rust unit & E2E tests
@@ -54,37 +55,13 @@ jobs:
       - name: Build Windows Release DLL & EXE
         run: cargo build --release --locked
 
-      - name: Publish WinUI 3 Desktop Frontend
+      - name: Flutter analyze, test & build Windows Release
+        working-directory: flutter_app
         run: |
-          dotnet publish winui/RemoteWindow.WinUI/RemoteWindow.WinUI.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true -o publish-winui
-
-      - name: Verify embedded Windows icons, GUI subsystem & WinUI assets
-        shell: pwsh
-        run: |
-          Add-Type -TypeDefinition @"
-          using System;
-          using System.Runtime.InteropServices;
-          public static class IconCheck {
-              [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-              public static extern uint ExtractIconEx(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
-          }
-          "@
-          foreach ($exe in @("target\release\remote_window.exe", "publish-winui\RemoteWindow.WinUI.exe")) {
-              if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
-              $resolved = (Resolve-Path $exe).Path
-              $count = [IconCheck]::ExtractIconEx($resolved, -1, $null, $null, 0)
-              Write-Host "$exe icon count: $count"
-              if ($count -lt 1) { throw "No embedded Win32 icon found in $exe" }
-              $bytes = [System.IO.File]::ReadAllBytes($resolved)
-              $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
-              $subsystem = [System.BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
-              Write-Host "$exe PE subsystem: $subsystem (expected 2 = WINDOWS_GUI)"
-              if ($subsystem -ne 2) { throw "Expected WINDOWS_GUI subsystem (2) for $exe, got $subsystem" }
-          }
-          foreach ($asset in @("publish-winui\Assets\app_icon.ico", "publish-winui\Assets\app_icon.png")) {
-              if (-not (Test-Path $asset)) { throw "Missing WinUI asset: $asset" }
-          }
-          Write-Host "All Windows embedded icons, GUI subsystem checks, and WinUI assets verified."
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+          flutter build windows --release --build-name "${{ needs.version.outputs.version }}" --build-number "${{ needs.version.outputs.version_code }}"
 
       - name: Stage Windows Release Assets
         shell: pwsh
@@ -92,9 +69,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           $ver = "${{ needs.version.outputs.version }}"
           Copy-Item "target\release\remote_window.exe" "release-assets\remote_window-v$ver-windows-x86_64.exe"
-          Copy-Item "target\release\remote_window.dll" "publish-winui\remote_window.dll" -Force
-          Copy-Item "scripts\create-desktop-shortcut.ps1" "publish-winui\create-desktop-shortcut.ps1" -Force
-          Compress-Archive -Path "publish-winui\*" -DestinationPath "release-assets\remote_window-v$ver-winui-x64.zip" -Force
+          $bundle = "flutter_app\build\windows\x64\runner\Release"
+          Copy-Item "target\release\remote_window.dll" "$bundle\remote_window.dll" -Force
+          Copy-Item "scripts\create-desktop-shortcut.ps1" "$bundle\create-desktop-shortcut.ps1" -Force
+          Compress-Archive -Path "$bundle\*" -DestinationPath "release-assets\remote_window-v$ver-flutter-win-x64.zip" -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -138,12 +116,13 @@ jobs:
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Setup Flutter stable
+        uses: subosito/flutter-action@v2
         with:
-          gradle-version: "9.3.1"
+          channel: stable
+          cache: true
 
-      - name: Patch Android version in workspace
+      - name: Patch versions in workspace
         run: node scripts/bump-version.mjs --set-version "${{ needs.version.outputs.version }}" --apply
 
       - name: Decode Release Keystore (if configured)
@@ -155,23 +134,29 @@ jobs:
             echo "RELEASE_STORE_FILE=/tmp/release.keystore" >> "$GITHUB_ENV"
           fi
 
-      - name: Run Android Unit Tests & Build APKs
+      - name: Flutter test & build Android APKs
+        working-directory: flutter_app
         env:
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          gradle -p android :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
+          flutter pub get
+          flutter test
+          flutter build apk --debug --build-name "${{ needs.version.outputs.version }}" --build-number "${{ needs.version.outputs.version_code }}"
+          flutter build apk --release --build-name "${{ needs.version.outputs.version }}" --build-number "${{ needs.version.outputs.version_code }}"
 
       - name: Stage Android Release Assets
         run: |
           mkdir -p release-assets
           VERSION="${{ needs.version.outputs.version }}"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "release-assets/remote_window-v${VERSION}-android-debug.apk"
-          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
-            cp android/app/build/outputs/apk/release/app-release.apk "release-assets/remote_window-v${VERSION}-android-release.apk"
-          elif [ -f android/app/build/outputs/apk/release/app-release-unsigned.apk ]; then
-            cp android/app/build/outputs/apk/release/app-release-unsigned.apk "release-assets/remote_window-v${VERSION}-android-release-unsigned.apk"
+          cp flutter_app/build/app/outputs/flutter-apk/app-debug.apk "release-assets/remote_window-v${VERSION}-android-debug.apk"
+          if [ -f flutter_app/build/app/outputs/flutter-apk/app-release.apk ]; then
+            if [ -n "${RELEASE_STORE_FILE:-}" ]; then
+              cp flutter_app/build/app/outputs/flutter-apk/app-release.apk "release-assets/remote_window-v${VERSION}-android-release.apk"
+            else
+              cp flutter_app/build/app/outputs/flutter-apk/app-release.apk "release-assets/remote_window-v${VERSION}-android-release-unsigned.apk"
+            fi
           fi
 
       - name: Upload Android artifact

@@ -2,12 +2,13 @@ use crate::audio::adpcm::decode_adpcm_to_stereo_i16;
 use crate::audio::playback::AudioPlayer;
 use crate::audio::{pcm_rms_i16_le, AudioChunk};
 use crate::auth::compute_auth_response;
-use crate::codec::{composite_patch, decode_jpeg_to_bgra};
+use crate::codec::{composite_patch, decode_jpeg_to_rgba, H264Decoder};
+use crate::diagnostics;
 use crate::protocol::{
     decode_video_frame_payload, norm_to_u16, AuthKind, ClientMessage, ControlCmd, FrameReassembler,
     InputEvent, MouseRelEntry, StreamConfig, UdpPacket, UdpPayload, ACK_CHANNEL_CONTROL,
-    ACK_CHANNEL_INPUT, AUDIO_CODEC_ADPCM, FRAME_KIND_DIRTY_RECT, FRAME_KIND_KEYFRAME,
-    PROTOCOL_VERSION,
+    ACK_CHANNEL_INPUT, AUDIO_CODEC_ADPCM, FRAME_KIND_DIRTY_RECT, FRAME_KIND_H264_IDR,
+    FRAME_KIND_H264_INTER, FRAME_KIND_KEYFRAME, PROTOCOL_VERSION, UDP_FLAG_SUPPORT_H264,
 };
 use crate::session_log::SessionLogEntry;
 use crate::transport::udp::configure_udp_socket_buffers;
@@ -27,20 +28,26 @@ pub struct DecodedFrame {
     pub capture_height: u32,
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub rgba: Vec<u8>,
 }
 
 impl DecodedFrame {
-    /// Converts the BGRA canvas to `egui::ColorImage` (RGBA) for fallback egui rendering.
+    /// Converts the RGBA canvas directly to `egui::ColorImage` for fallback egui rendering.
     pub fn to_egui_color_image(&self) -> egui::ColorImage {
-        let mut rgba = self.bgra.clone();
-        for px in rgba.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
         egui::ColorImage::from_rgba_unmultiplied(
             [self.width as usize, self.height as usize],
-            &rgba,
+            &self.rgba,
         )
+    }
+
+    /// Copies RGBA pixels into a caller-supplied BGRA buffer (for legacy WinUI clients).
+    pub fn copy_to_bgra(&self, out: &mut [u8]) {
+        for (src, dst) in self.rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
     }
 }
 
@@ -85,6 +92,14 @@ pub struct ClientStats {
     pub fec_recovered_shards: u64,
     pub dirty_rect_frames: u64,
     pub protocol_label: String,
+    pub codec_mode: String,
+    pub flicker_event_count: u64,
+    pub black_frame_skipped_count: u64,
+    pub keyframe_request_count: u64,
+    pub keyframe_storm_count: u64,
+    pub abandoned_frames: u64,
+    pub decode_p95_ms: f32,
+    pub render_max_gap_ms: u32,
 }
 
 struct PendingVideoFrame {
@@ -378,6 +393,18 @@ impl ClientHandle {
             total_rx_bytes: st.total_rx_bytes,
             total_tx_bytes: st.total_tx_bytes,
             avg_rtt_ms: st.avg_rtt_ms,
+            codec_mode: st.codec_mode,
+            flicker_event_count: st.flicker_event_count,
+            black_frame_skipped_count: st.black_frame_skipped_count,
+            dxgi_recreate_count: 0,
+            gdi_fallback_count: 0,
+            keyframe_request_count: st.keyframe_request_count,
+            keyframe_storm_count: st.keyframe_storm_count,
+            fec_recovered_shards: st.fec_recovered_shards,
+            abandoned_frames: st.abandoned_frames,
+            decode_p95_ms: st.decode_p95_ms,
+            render_max_gap_ms: st.render_max_gap_ms,
+            input_reorder_count: 0,
         }
     }
 
@@ -534,7 +561,7 @@ async fn authenticate_udp(
     // Step 2: Send AuthResponse (retry every 300ms up to 6s) until AuthResult
     let response = compute_auth_response(secret, &challenge_nonce);
     let auth_resp = UdpPacket {
-        flags: 0,
+        flags: UDP_FLAG_SUPPORT_H264,
         session_id,
         seq: 2,
         payload: UdpPayload::AuthResponse {
@@ -695,27 +722,33 @@ async fn run_client(
         ctx.request_repaint();
     }
 
-    let pending_slot = Arc::new((Mutex::new(None::<PendingVideoFrame>), Condvar::new()));
+    let pending_queue = Arc::new((Mutex::new(VecDeque::<PendingVideoFrame>::with_capacity(8)), Condvar::new()));
+    let need_keyframe_flag = Arc::new(AtomicBool::new(false));
+    let feedback_notify = Arc::new(Notify::new());
     let dec_stop = Arc::clone(&stop_flag);
-    let dec_slot = Arc::clone(&pending_slot);
+    let dec_queue = Arc::clone(&pending_queue);
     let dec_latest = Arc::clone(&latest_frame);
     let dec_stats = Arc::clone(&stats);
     let dec_rx_counter = Arc::clone(&total_rx_bytes);
     let dec_tx_counter = Arc::clone(&total_tx_bytes);
     let dec_fps_atomic = Arc::new(AtomicU8::new(0));
     let dec_fps_c = Arc::clone(&dec_fps_atomic);
+    let dec_need_kf = Arc::clone(&need_keyframe_flag);
+    let dec_fb_notify = Arc::clone(&feedback_notify);
     let dec_ctx = egui_ctx.clone();
     let decoder_thread = std::thread::Builder::new()
         .name("client-udp-decode".into())
         .spawn(move || {
             run_decode_loop(
                 dec_stop,
-                dec_slot,
+                dec_queue,
                 dec_latest,
                 dec_stats,
                 dec_rx_counter,
                 dec_tx_counter,
                 dec_fps_c,
+                dec_need_kf,
+                dec_fb_notify,
                 session_start,
                 dec_ctx,
             );
@@ -727,8 +760,6 @@ async fn run_client(
     let latest_rtt_ms = Arc::new(AtomicU32::new(0));
     let latest_jitter_ms = Arc::new(AtomicU32::new(0));
     let latest_loss_permille = Arc::new(AtomicU32::new(0));
-    let need_keyframe_flag = Arc::new(AtomicBool::new(false));
-    let feedback_notify = Arc::new(Notify::new());
 
     // Priority UDP Writer Task: P0 MouseFast > P1 Reliable ARQ / Ping / Feedback / Control
     let w_sock = Arc::clone(&socket);
@@ -1078,6 +1109,41 @@ async fn run_client(
     let mut prev_rtt: Option<u64> = None;
     let mut last_rx_activity = Instant::now();
     let mut sim_rng_state: u32 = 0x1357_9BDF;
+    let mut kf_req_times: VecDeque<Instant> = VecDeque::new();
+    let mut last_loss_pct = 0.0f32;
+    let mut last_loss_burst_log = Instant::now() - Duration::from_secs(10);
+
+    let record_kf_request = |reason: &str,
+                             kf_times: &mut VecDeque<Instant>,
+                             stats: &Arc<Mutex<ClientStats>>,
+                             need_kf: &Arc<AtomicBool>,
+                             fb_notify: &Arc<Notify>| {
+        let now = Instant::now();
+        kf_times.push_back(now);
+        while kf_times.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(2)) {
+            kf_times.pop_front();
+        }
+        let storm = kf_times.len() >= 3;
+        {
+            let mut st = stats.lock().unwrap();
+            st.keyframe_request_count += 1;
+            if storm {
+                st.keyframe_storm_count += 1;
+                st.flicker_event_count += 1;
+            }
+        }
+        if storm {
+            diagnostics::record_event(
+                "loss",
+                "warn",
+                "keyframe_storm",
+                format!("Keyframe storm detected ({} requests in 2s): {reason}", kf_times.len()),
+                serde_json::json!({ "requests_in_2s": kf_times.len(), "reason": reason }),
+            );
+        }
+        need_kf.store(true, Ordering::Release);
+        fb_notify.notify_one();
+    };
 
     while !stop_flag.load(Ordering::Relaxed) {
         let recv_fut = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf));
@@ -1093,7 +1159,7 @@ async fn run_client(
             Ok(Err(err)) => {
                 if !stop_flag.load(Ordering::Relaxed) {
                     stop_flag.store(true, Ordering::SeqCst);
-                    pending_slot.1.notify_all();
+                    pending_queue.1.notify_all();
                     writer_task.abort();
                     let _ = decoder_thread.join();
                     return Err(err.into());
@@ -1103,7 +1169,7 @@ async fn run_client(
             Err(_) => {
                 if last_rx_activity.elapsed() > Duration::from_secs(12) {
                     stop_flag.store(true, Ordering::SeqCst);
-                    pending_slot.1.notify_all();
+                    pending_queue.1.notify_all();
                     writer_task.abort();
                     let _ = decoder_thread.join();
                     anyhow::bail!("UDP 连接已超时（远端无响应）");
@@ -1148,46 +1214,81 @@ async fn run_client(
                 );
                 let fec_now = reassembler.stats.fec_recovered_shards;
                 if fec_now != prev_fec_recovered || had_gap {
-                    let mut st = stats.lock().unwrap();
-                    st.fec_recovered_shards = fec_now;
-                    st.fec_group_size = fec_group_size;
-                    st.total_dropped_frames = reassembler.stats.abandoned_frames;
-                    let total_expected = reassembler.stats.completed_frames + reassembler.stats.abandoned_frames;
-                    if total_expected > 0 {
-                        let loss = (reassembler.stats.abandoned_frames as f32) * 100.0
-                            / (total_expected as f32);
-                        st.loss_rate_pct = loss.clamp(0.0, 100.0);
-                        st.avg_loss_pct = st.loss_rate_pct;
-                        latest_loss_permille.store((loss * 10.0).round() as u32, Ordering::Relaxed);
+                    let mut burst_loss = None;
+                    {
+                        let mut st = stats.lock().unwrap();
+                        st.fec_recovered_shards = fec_now;
+                        st.fec_group_size = fec_group_size;
+                        st.total_dropped_frames = reassembler.stats.abandoned_frames;
+                        st.abandoned_frames = reassembler.stats.abandoned_frames;
+                        let total_expected =
+                            reassembler.stats.completed_frames + reassembler.stats.abandoned_frames;
+                        if total_expected > 0 {
+                            let loss = (reassembler.stats.abandoned_frames as f32) * 100.0
+                                / (total_expected as f32);
+                            st.loss_rate_pct = loss.clamp(0.0, 100.0);
+                            st.avg_loss_pct = st.loss_rate_pct;
+                            latest_loss_permille
+                                .store((loss * 10.0).round() as u32, Ordering::Relaxed);
+                            if loss - last_loss_pct > 5.0
+                                && last_loss_burst_log.elapsed() >= Duration::from_secs(1)
+                            {
+                                burst_loss = Some((last_loss_pct, loss));
+                                last_loss_burst_log = Instant::now();
+                            }
+                            last_loss_pct = loss;
+                        }
+                    }
+                    if let Some((prev_l, curr_l)) = burst_loss {
+                        diagnostics::record_event(
+                            "loss",
+                            "warn",
+                            "packet_loss_burst",
+                            format!("Packet loss jumped from {prev_l:.1}% to {curr_l:.1}%"),
+                            serde_json::json!({
+                                "prev_loss_pct": prev_l,
+                                "loss_pct": curr_l,
+                                "abandoned_frames": reassembler.stats.abandoned_frames,
+                                "fec_recovered_shards": fec_now,
+                            }),
+                        );
                     }
                 }
                 if had_gap {
                     waiting_for_keyframe = true;
-                    need_keyframe_flag.store(true, Ordering::Release);
-                    feedback_notify.notify_one();
+                    record_kf_request(
+                        "frame_gap",
+                        &mut kf_req_times,
+                        &stats,
+                        &need_keyframe_flag,
+                        &feedback_notify,
+                    );
                 }
 
                 if let Some((frame_seq, full_bytes)) = completed {
                     if let Ok(vp) = decode_video_frame_payload(&full_bytes) {
-                        if waiting_for_keyframe && vp.frame_kind != FRAME_KIND_KEYFRAME {
+                        let is_key = vp.frame_kind == FRAME_KIND_KEYFRAME
+                            || vp.frame_kind == FRAME_KIND_H264_IDR;
+                        let is_h264 = vp.frame_kind == FRAME_KIND_H264_IDR
+                            || vp.frame_kind == FRAME_KIND_H264_INTER;
+                        if waiting_for_keyframe && !is_key {
                             need_keyframe_flag.store(true, Ordering::Release);
                             feedback_notify.notify_one();
                             continue;
                         }
-                        if vp.frame_kind == FRAME_KIND_KEYFRAME {
+                        if is_key {
                             waiting_for_keyframe = false;
                         }
                         {
                             let mut st = stats.lock().unwrap();
                             st.effective_quality = vp.effective_quality;
                             st.fec_group_size = fec_group_size;
+                            st.codec_mode = if is_h264 { "H264" } else { "JPEG" }.to_string();
                             if vp.frame_kind == FRAME_KIND_DIRTY_RECT {
                                 st.dirty_rect_frames += 1;
                             }
                         }
-                        let (lock, cvar) = &*pending_slot;
-                        let mut guard = lock.lock().unwrap();
-                        *guard = Some(PendingVideoFrame {
+                        let item = PendingVideoFrame {
                             seq: frame_seq as u64,
                             frame_kind: vp.frame_kind,
                             effective_quality: vp.effective_quality,
@@ -1198,8 +1299,41 @@ async fn run_client(
                             rect_x: vp.rect_x,
                             rect_y: vp.rect_y,
                             jpeg_data: vp.jpeg_data,
-                        });
-                        cvar.notify_one();
+                        };
+                        let (lock, cvar) = &*pending_queue;
+                        let mut queue_overflow = false;
+                        {
+                            let mut guard = lock.lock().unwrap();
+                            if is_key {
+                                guard.clear();
+                                guard.push_back(item);
+                            } else if guard.len() >= 6 {
+                                guard.clear();
+                                waiting_for_keyframe = true;
+                                queue_overflow = true;
+                            } else {
+                                guard.push_back(item);
+                            }
+                        }
+                        if queue_overflow {
+                            stats.lock().unwrap().flicker_event_count += 1;
+                            diagnostics::record_event(
+                                "flicker",
+                                "warn",
+                                "flicker_suspect",
+                                "Decode queue overflowed (6 frames); dropped inter frames and requested keyframe",
+                                serde_json::json!({ "frame_seq": frame_seq, "reason": "queue_overflow" }),
+                            );
+                            record_kf_request(
+                                "queue_overflow",
+                                &mut kf_req_times,
+                                &stats,
+                                &need_keyframe_flag,
+                                &feedback_notify,
+                            );
+                        } else {
+                            cvar.notify_one();
+                        }
                     }
                 }
             }
@@ -1329,7 +1463,7 @@ async fn run_client(
         let _ = socket.send(&disc_wire).await;
         let _ = socket.send(&disc_wire).await;
     }
-    pending_slot.1.notify_all();
+    pending_queue.1.notify_all();
     writer_task.abort();
     let _ = decoder_thread.join();
     Ok(())
@@ -1338,36 +1472,43 @@ async fn run_client(
 #[allow(clippy::too_many_arguments)]
 fn run_decode_loop(
     stop: Arc<AtomicBool>,
-    pending_slot: Arc<(Mutex<Option<PendingVideoFrame>>, Condvar)>,
+    pending_queue: Arc<(Mutex<VecDeque<PendingVideoFrame>>, Condvar)>,
     latest_frame: Arc<Mutex<Option<Arc<DecodedFrame>>>>,
     stats: Arc<Mutex<ClientStats>>,
     total_rx_counter: Arc<AtomicU64>,
     total_tx_counter: Arc<AtomicU64>,
     dec_fps_atomic: Arc<AtomicU8>,
+    need_keyframe_flag: Arc<AtomicBool>,
+    feedback_notify: Arc<Notify>,
     session_start: Instant,
     egui_ctx: Option<egui::Context>,
 ) {
-    let (lock, cvar) = &*pending_slot;
+    let (lock, cvar) = &*pending_queue;
     let mut win_start = Instant::now();
     let mut frames_in_win = 0u32;
     let mut bytes_in_win = 0usize;
     let mut prev_rx_total = total_rx_counter.load(Ordering::Relaxed);
     let mut prev_tx_total = total_tx_counter.load(Ordering::Relaxed);
     let mut total_decoded = 0u64;
-    let mut canvas_bgra: Vec<u8> = Vec::new();
+    let mut canvas_rgba: Vec<u8> = Vec::new();
     let mut canvas_w = 0u32;
     let mut canvas_h = 0u32;
+    let mut h264_decoder: Option<H264Decoder> = None;
+    let mut decode_ms_ring: VecDeque<f32> = VecDeque::with_capacity(120);
+    let mut last_frame_out_at: Option<Instant> = None;
+    let mut render_max_gap_ms = 0u32;
+    let mut last_gap_warn_at = Instant::now() - Duration::from_secs(10);
 
     loop {
         let frame = {
             let mut guard = lock.lock().unwrap();
-            while guard.is_none() && !stop.load(Ordering::Relaxed) {
+            while guard.is_empty() && !stop.load(Ordering::Relaxed) {
                 guard = cvar.wait(guard).unwrap();
             }
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            guard.take()
+            guard.pop_front()
         };
 
         let Some(frame) = frame else {
@@ -1375,85 +1516,246 @@ fn run_decode_loop(
         };
 
         let payload_len = frame.jpeg_data.len();
-        match decode_jpeg_to_bgra(&frame.jpeg_data) {
-            Ok((dw, dh, bgra)) => {
-                if frame.frame_kind == FRAME_KIND_KEYFRAME
-                    || canvas_w != frame.encoded_width
-                    || canvas_h != frame.encoded_height
-                    || canvas_bgra.len()
-                        != (frame.encoded_width as usize) * (frame.encoded_height as usize) * 4
-                {
-                    canvas_w = dw;
-                    canvas_h = dh;
-                    canvas_bgra = bgra;
-                } else {
-                    composite_patch(
-                        &mut canvas_bgra,
-                        canvas_w,
-                        canvas_h,
-                        &bgra,
-                        frame.rect_x as u32,
-                        frame.rect_y as u32,
-                        dw,
-                        dh,
-                    );
-                }
+        let decode_start = Instant::now();
 
-                let decoded_arc = Arc::new(DecodedFrame {
-                    seq: frame.seq,
-                    capture_width: frame.capture_width,
-                    capture_height: frame.capture_height,
-                    width: canvas_w,
-                    height: canvas_h,
-                    bgra: canvas_bgra.clone(),
-                });
-                *latest_frame.lock().unwrap() = Some(decoded_arc);
-
-                frames_in_win += 1;
-                total_decoded += 1;
-                bytes_in_win += payload_len;
-
-                {
-                    let mut st = stats.lock().unwrap();
-                    st.capture_width = frame.capture_width;
-                    st.capture_height = frame.capture_height;
-                    st.encoded_width = canvas_w;
-                    st.encoded_height = canvas_h;
-                    st.effective_quality = frame.effective_quality;
-                    st.total_video_frames = total_decoded;
-                    let rx_now = total_rx_counter.load(Ordering::Relaxed);
-                    let tx_now = total_tx_counter.load(Ordering::Relaxed);
-                    st.total_rx_bytes = rx_now;
-                    st.total_tx_bytes = tx_now;
-
-                    let elapsed = win_start.elapsed();
-                    if elapsed >= Duration::from_secs(1) {
-                        let secs = elapsed.as_secs_f32().max(0.001);
-                        let total_secs = session_start.elapsed().as_secs_f32().max(0.1);
-                        let fps_now = (frames_in_win as f32) / secs;
-                        st.fps = fps_now;
-                        dec_fps_atomic.store(fps_now.round().clamp(0.0, 255.0) as u8, Ordering::Relaxed);
-                        st.avg_fps = (total_decoded as f32) / total_secs;
-                        st.kbps = (bytes_in_win as f32) / 1024.0 / secs;
-                        st.rx_kbps = ((rx_now.saturating_sub(prev_rx_total)) as f32) / 1024.0 / secs;
-                        st.tx_kbps = ((tx_now.saturating_sub(prev_tx_total)) as f32) / 1024.0 / secs;
-                        prev_rx_total = rx_now;
-                        prev_tx_total = tx_now;
-                        frames_in_win = 0;
-                        bytes_in_win = 0;
-                        win_start = Instant::now();
+        let decoded_res: Option<(u32, u32, Vec<u8>)> = match frame.frame_kind {
+            FRAME_KIND_H264_IDR | FRAME_KIND_H264_INTER => {
+                if h264_decoder.is_none() {
+                    match H264Decoder::new() {
+                        Ok(dec) => h264_decoder = Some(dec),
+                        Err(err) => {
+                            log::warn!("H.264 decoder init failed: {err}");
+                            diagnostics::record_event(
+                                "codec",
+                                "error",
+                                "h264_decode_init_error",
+                                format!("H.264 decoder init failed: {err}"),
+                                serde_json::json!({}),
+                            );
+                        }
                     }
                 }
-
-                if let Some(ctx) = &egui_ctx {
-                    ctx.request_repaint();
+                if let Some(dec) = h264_decoder.as_mut() {
+                    match dec.decode_to_rgba(&frame.jpeg_data) {
+                        Ok(Some((dw, dh, rgba))) => {
+                            canvas_w = dw;
+                            canvas_h = dh;
+                            canvas_rgba = rgba;
+                            Some((dw, dh, canvas_rgba.clone()))
+                        }
+                        Ok(None) => None,
+                        Err(err) => {
+                            log::warn!("H.264 decode error: {err}");
+                            let _ = dec.reset();
+                            stats.lock().unwrap().flicker_event_count += 1;
+                            diagnostics::record_event(
+                                "flicker",
+                                "warn",
+                                "flicker_suspect",
+                                format!("H.264 decode error; resetting decoder and requesting IDR: {err}"),
+                                serde_json::json!({ "frame_seq": frame.seq, "reason": "h264_decode_error" }),
+                            );
+                            need_keyframe_flag.store(true, Ordering::Release);
+                            feedback_notify.notify_one();
+                            None
+                        }
+                    }
+                } else {
+                    None
                 }
             }
-            Err(err) => {
-                log::warn!("Client JPEG decode failed: {err}");
+            FRAME_KIND_KEYFRAME => match decode_jpeg_to_rgba(&frame.jpeg_data) {
+                Ok((dw, dh, rgba)) => {
+                    canvas_w = dw;
+                    canvas_h = dh;
+                    canvas_rgba = rgba;
+                    Some((dw, dh, canvas_rgba.clone()))
+                }
+                Err(err) => {
+                    log::warn!("Client JPEG keyframe decode failed: {err}");
+                    need_keyframe_flag.store(true, Ordering::Release);
+                    feedback_notify.notify_one();
+                    None
+                }
+            },
+            FRAME_KIND_DIRTY_RECT => {
+                let expected = (frame.encoded_width as usize) * (frame.encoded_height as usize) * 4;
+                if canvas_w != frame.encoded_width
+                    || canvas_h != frame.encoded_height
+                    || canvas_rgba.len() != expected
+                {
+                    // NEVER overwrite mismatched/empty canvas with a partial dirty-rect patch!
+                    stats.lock().unwrap().flicker_event_count += 1;
+                    diagnostics::record_event(
+                        "flicker",
+                        "warn",
+                        "flicker_suspect",
+                        "Dropped dirty-rect patch due to uninitialized/mismatched canvas; requesting keyframe",
+                        serde_json::json!({
+                            "frame_seq": frame.seq,
+                            "canvas_w": canvas_w,
+                            "canvas_h": canvas_h,
+                            "expected_w": frame.encoded_width,
+                            "expected_h": frame.encoded_height,
+                            "reason": "dirty_rect_mismatch",
+                        }),
+                    );
+                    need_keyframe_flag.store(true, Ordering::Release);
+                    feedback_notify.notify_one();
+                    None
+                } else {
+                    match decode_jpeg_to_rgba(&frame.jpeg_data) {
+                        Ok((dw, dh, patch)) => {
+                            composite_patch(
+                                &mut canvas_rgba,
+                                canvas_w,
+                                canvas_h,
+                                &patch,
+                                frame.rect_x as u32,
+                                frame.rect_y as u32,
+                                dw,
+                                dh,
+                            );
+                            Some((canvas_w, canvas_h, canvas_rgba.clone()))
+                        }
+                        Err(err) => {
+                            log::warn!("Client JPEG dirty-rect decode failed: {err}");
+                            need_keyframe_flag.store(true, Ordering::Release);
+                            feedback_notify.notify_one();
+                            None
+                        }
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        let decode_ms = decode_start.elapsed().as_secs_f32() * 1000.0;
+
+        if let Some((out_w, out_h, rgba_out)) = decoded_res {
+            let now = Instant::now();
+            if let Some(prev_out) = last_frame_out_at {
+                let gap_ms = now.duration_since(prev_out).as_millis() as u32;
+                if gap_ms <= 2000 {
+                    if gap_ms > render_max_gap_ms {
+                        render_max_gap_ms = gap_ms;
+                    }
+                    if gap_ms > 120 && last_gap_warn_at.elapsed() >= Duration::from_millis(500) {
+                        last_gap_warn_at = now;
+                        stats.lock().unwrap().flicker_event_count += 1;
+                        diagnostics::record_event(
+                            "flicker",
+                            "warn",
+                            "flicker_suspect",
+                            format!("Large render frame gap detected: {gap_ms}ms"),
+                            serde_json::json!({
+                                "render_gap_ms": gap_ms,
+                                "decode_ms": decode_ms,
+                                "frame_seq": frame.seq,
+                                "reason": "render_gap",
+                            }),
+                        );
+                    }
+                }
+            }
+            last_frame_out_at = Some(now);
+
+            if decode_ms_ring.len() >= 120 {
+                decode_ms_ring.pop_front();
+            }
+            decode_ms_ring.push_back(decode_ms);
+
+            let decoded_arc = Arc::new(DecodedFrame {
+                seq: frame.seq,
+                capture_width: frame.capture_width,
+                capture_height: frame.capture_height,
+                width: out_w,
+                height: out_h,
+                rgba: rgba_out,
+            });
+            *latest_frame.lock().unwrap() = Some(decoded_arc);
+
+            frames_in_win += 1;
+            total_decoded += 1;
+            bytes_in_win += payload_len;
+
+            let mut perf_sample = None;
+            {
+                let mut st = stats.lock().unwrap();
+                st.capture_width = frame.capture_width;
+                st.capture_height = frame.capture_height;
+                st.encoded_width = out_w;
+                st.encoded_height = out_h;
+                st.effective_quality = frame.effective_quality;
+                st.total_video_frames = total_decoded;
+                st.render_max_gap_ms = render_max_gap_ms;
+                let rx_now = total_rx_counter.load(Ordering::Relaxed);
+                let tx_now = total_tx_counter.load(Ordering::Relaxed);
+                st.total_rx_bytes = rx_now;
+                st.total_tx_bytes = tx_now;
+
+                let elapsed = win_start.elapsed();
+                if elapsed >= Duration::from_secs(1) {
+                    let secs = elapsed.as_secs_f32().max(0.001);
+                    let total_secs = session_start.elapsed().as_secs_f32().max(0.1);
+                    let fps_now = (frames_in_win as f32) / secs;
+                    st.fps = fps_now;
+                    dec_fps_atomic.store(fps_now.round().clamp(0.0, 255.0) as u8, Ordering::Relaxed);
+                    st.avg_fps = (total_decoded as f32) / total_secs;
+                    st.kbps = (bytes_in_win as f32) / 1024.0 / secs;
+                    st.rx_kbps = ((rx_now.saturating_sub(prev_rx_total)) as f32) / 1024.0 / secs;
+                    st.tx_kbps = ((tx_now.saturating_sub(prev_tx_total)) as f32) / 1024.0 / secs;
+
+                    let p95 = compute_p95(&decode_ms_ring);
+                    st.decode_p95_ms = p95;
+
+                    perf_sample = Some(serde_json::json!({
+                        "fps": fps_now,
+                        "rtt_ms": st.rtt_ms,
+                        "loss_pct": st.loss_rate_pct,
+                        "kbps": st.kbps,
+                        "decode_p95_ms": p95,
+                        "render_max_gap_ms": render_max_gap_ms,
+                        "codec_mode": st.codec_mode,
+                        "fec_group_size": st.fec_group_size,
+                        "flicker_event_count": st.flicker_event_count,
+                    }));
+
+                    prev_rx_total = rx_now;
+                    prev_tx_total = tx_now;
+                    frames_in_win = 0;
+                    bytes_in_win = 0;
+                    win_start = Instant::now();
+                }
+            }
+
+            if let Some(metrics) = perf_sample {
+                diagnostics::record_event(
+                    "perf",
+                    "info",
+                    "perf_sample",
+                    "Periodic 1s client video performance sample",
+                    metrics,
+                );
+            }
+
+            if let Some(ctx) = &egui_ctx {
+                ctx.request_repaint();
             }
         }
     }
+}
+
+fn compute_p95(samples: &VecDeque<f32>) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted: Vec<f32> = samples.iter().copied().collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((sorted.len() as f32 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[idx]
 }
 
 fn local_device_name() -> String {

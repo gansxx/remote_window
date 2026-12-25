@@ -1,5 +1,11 @@
 use anyhow::{bail, Context, Result};
 use jpeg_encoder::{ColorType, Encoder};
+use openh264::decoder::Decoder as OpenH264Decoder;
+use openh264::encoder::{
+    BitRate, Encoder as OpenH264Encoder, EncoderConfig, FrameRate, FrameType, UsageType,
+};
+use openh264::formats::{YUVSlices, YUVSource};
+use openh264::OpenH264API;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
@@ -290,9 +296,380 @@ pub fn composite_patch(
     }
 }
 
+/// Rounds dimensions down to even values with a minimum of 16 for H.264 I420.
+pub fn align_h264_dims(width: u32, height: u32) -> (u32, u32) {
+    ((width & !1).max(16), (height & !1).max(16))
+}
+
+/// Fast fixed-point BT.601 conversion from tightly packed BGRA to planar I420 (Y, U, V).
+/// Output buffer is resized to `w * h * 3 / 2`. If `width`/`height` are odd, the last row/col is cropped.
+pub fn bgra_to_i420(bgra: &[u8], width: u32, height: u32, y_plane: &mut Vec<u8>, u_plane: &mut Vec<u8>, v_plane: &mut Vec<u8>) -> Result<(usize, usize)> {
+    let expected = (width as usize) * (height as usize) * 4;
+    if bgra.len() < expected {
+        bail!(
+            "BGRA buffer too small for I420 conversion: got {}, expected {}",
+            bgra.len(),
+            expected
+        );
+    }
+    let w = (width & !1) as usize;
+    let h = (height & !1) as usize;
+    if w < 2 || h < 2 {
+        bail!("image too small for I420 conversion: {width}x{height}");
+    }
+    let cw = w / 2;
+    let ch = h / 2;
+    y_plane.resize(w * h, 0);
+    u_plane.resize(cw * ch, 0);
+    v_plane.resize(cw * ch, 0);
+
+    let src_stride = (width as usize) * 4;
+    for y in (0..h).step_by(2) {
+        let row0 = &bgra[y * src_stride..y * src_stride + w * 4];
+        let row1 = &bgra[(y + 1) * src_stride..(y + 1) * src_stride + w * 4];
+        let (y_row0, y_row1) = y_plane[y * w..(y + 2) * w].split_at_mut(w);
+        let uv_row = y / 2;
+        let u_out = &mut u_plane[uv_row * cw..(uv_row + 1) * cw];
+        let v_out = &mut v_plane[uv_row * cw..(uv_row + 1) * cw];
+
+        for cx in 0..cw {
+            let x = cx * 2;
+            let p00 = x * 4;
+            let p01 = p00 + 4;
+
+            let b00 = row0[p00] as i32;
+            let g00 = row0[p00 + 1] as i32;
+            let r00 = row0[p00 + 2] as i32;
+
+            let b01 = row0[p01] as i32;
+            let g01 = row0[p01 + 1] as i32;
+            let r01 = row0[p01 + 2] as i32;
+
+            let b10 = row1[p00] as i32;
+            let g10 = row1[p00 + 1] as i32;
+            let r10 = row1[p00 + 2] as i32;
+
+            let b11 = row1[p01] as i32;
+            let g11 = row1[p01 + 1] as i32;
+            let r11 = row1[p01 + 2] as i32;
+
+            y_row0[x] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            y_row0[x + 1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            y_row1[x] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            y_row1[x + 1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16).clamp(0, 255) as u8;
+
+            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+            u_out[cx] = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(0, 255) as u8;
+            v_out[cx] = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).clamp(0, 255) as u8;
+        }
+    }
+
+    Ok((w, h))
+}
+
+/// Fast fixed-point BT.601 conversion from planar I420 to RGBA8888.
+#[allow(clippy::too_many_arguments)]
+pub fn i420_to_rgba(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    y_stride: usize,
+    u_stride: usize,
+    v_stride: usize,
+    width: usize,
+    height: usize,
+    rgba_out: &mut Vec<u8>,
+) {
+    i420_to_rgbx::<false>(y, u, v, y_stride, u_stride, v_stride, width, height, rgba_out);
+}
+
+/// Fast fixed-point BT.601 conversion from planar I420 to BGRA8888.
+#[allow(clippy::too_many_arguments)]
+pub fn i420_to_bgra(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    y_stride: usize,
+    u_stride: usize,
+    v_stride: usize,
+    width: usize,
+    height: usize,
+    bgra_out: &mut Vec<u8>,
+) {
+    i420_to_rgbx::<true>(y, u, v, y_stride, u_stride, v_stride, width, height, bgra_out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn i420_to_rgbx<const BGRA: bool>(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    y_stride: usize,
+    u_stride: usize,
+    v_stride: usize,
+    width: usize,
+    height: usize,
+    out: &mut Vec<u8>,
+) {
+    out.resize(width * height * 4, 255);
+    let dst_stride = width * 4;
+    for row in 0..height {
+        let uv_row = row / 2;
+        let y_base = row * y_stride;
+        let u_base = uv_row * u_stride;
+        let v_base = uv_row * v_stride;
+        let dst_row = &mut out[row * dst_stride..(row + 1) * dst_stride];
+
+        for col in 0..width {
+            let uv_col = col / 2;
+            let yy = y[y_base + col] as i32 - 16;
+            let c = if yy > 0 { 298 * yy } else { 0 };
+            let d = u[u_base + uv_col] as i32 - 128;
+            let e = v[v_base + uv_col] as i32 - 128;
+
+            let r = ((c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+
+            let p = col * 4;
+            if BGRA {
+                dst_row[p] = b;
+                dst_row[p + 1] = g;
+                dst_row[p + 2] = r;
+            } else {
+                dst_row[p] = r;
+                dst_row[p + 1] = g;
+                dst_row[p + 2] = b;
+            }
+            dst_row[p + 3] = 255;
+        }
+    }
+}
+
+/// Computes dynamic H.264 target bitrate (bps) from quality (`20..=95`), dimensions, and FPS.
+pub fn compute_h264_target_bitrate(quality: u8, width: u32, height: u32, fps: u8) -> u32 {
+    let pixels = (width as f64) * (height as f64);
+    let q_norm = (quality.clamp(20, 95) as f64) / 70.0;
+    let fps_norm = (fps.clamp(5, 60) as f64) / 30.0;
+    let base_bps = (pixels / (1280.0 * 720.0)) * 2_500_000.0;
+    let raw = (base_bps * q_norm * fps_norm.sqrt()).round() as u32;
+    raw.clamp(500_000, 10_000_000)
+}
+
+/// Stateful OpenH264 inter-frame screen-content encoder (zero external NASM/FFmpeg runtime deps).
+pub struct H264Encoder {
+    encoder: Option<OpenH264Encoder>,
+    width: u32,
+    height: u32,
+    target_bitrate: u32,
+    target_fps: u8,
+    y_plane: Vec<u8>,
+    u_plane: Vec<u8>,
+    v_plane: Vec<u8>,
+}
+
+impl Default for H264Encoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl H264Encoder {
+    pub fn new() -> Self {
+        Self {
+            encoder: None,
+            width: 0,
+            height: 0,
+            target_bitrate: 0,
+            target_fps: 0,
+            y_plane: Vec::new(),
+            u_plane: Vec::new(),
+            v_plane: Vec::new(),
+        }
+    }
+
+    fn ensure_encoder(&mut self, width: u32, height: u32, quality: u8, fps: u8) -> Result<bool> {
+        let bitrate = compute_h264_target_bitrate(quality, width, height, fps);
+        let br_diff = self.target_bitrate.abs_diff(bitrate);
+        let need_recreate = self.encoder.is_none()
+            || self.width != width
+            || self.height != height
+            || self.target_fps != fps
+            || (self.target_bitrate > 0 && br_diff * 4 >= self.target_bitrate);
+
+        if need_recreate {
+            let api = OpenH264API::from_source();
+            let config = EncoderConfig::new()
+                .bitrate(BitRate::from_bps(bitrate))
+                .max_frame_rate(FrameRate::from_hz(fps.clamp(5, 60) as f32))
+                .usage_type(UsageType::ScreenContentRealTime)
+                .skip_frames(false);
+            let enc = OpenH264Encoder::with_api_config(api, config)
+                .context("initialize OpenH264 encoder")?;
+            self.encoder = Some(enc);
+            self.width = width;
+            self.height = height;
+            self.target_bitrate = bitrate;
+            self.target_fps = fps;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Encodes a tightly packed BGRA frame into an Annex-B H.264 bitstream.
+    /// Returns `(is_idr, annex_b_bytes, encoded_width, encoded_height)`.
+    pub fn encode_bgra(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        quality: u8,
+        fps: u8,
+        force_idr: bool,
+    ) -> Result<(bool, Vec<u8>, u32, u32)> {
+        let (w, h) = bgra_to_i420(bgra, width, height, &mut self.y_plane, &mut self.u_plane, &mut self.v_plane)?;
+        let (ew, eh) = align_h264_dims(w as u32, h as u32);
+        if ew as usize != w || eh as usize != h {
+            // Pad very tiny synthetic frames if needed
+            let (pw, ph) = (ew as usize, eh as usize);
+            let mut y_pad = vec![16u8; pw * ph];
+            let mut u_pad = vec![128u8; (pw / 2) * (ph / 2)];
+            let mut v_pad = vec![128u8; (pw / 2) * (ph / 2)];
+            for r in 0..h.min(ph) {
+                let cw = w.min(pw);
+                y_pad[r * pw..r * pw + cw].copy_from_slice(&self.y_plane[r * w..r * w + cw]);
+            }
+            for r in 0..(h / 2).min(ph / 2) {
+                let cw = (w / 2).min(pw / 2);
+                u_pad[r * (pw / 2)..r * (pw / 2) + cw]
+                    .copy_from_slice(&self.u_plane[r * (w / 2)..r * (w / 2) + cw]);
+                v_pad[r * (pw / 2)..r * (pw / 2) + cw]
+                    .copy_from_slice(&self.v_plane[r * (w / 2)..r * (w / 2) + cw]);
+            }
+            self.y_plane = y_pad;
+            self.u_plane = u_pad;
+            self.v_plane = v_pad;
+        }
+
+        let recreated = self.ensure_encoder(ew, eh, quality, fps)?;
+        let encoder = self.encoder.as_mut().context("OpenH264 encoder missing")?;
+        if force_idr || recreated {
+            encoder.force_intra_frame();
+        }
+
+        let yuv = YUVSlices::new(
+            (&self.y_plane, &self.u_plane, &self.v_plane),
+            (ew as usize, eh as usize),
+            (ew as usize, (ew as usize) / 2, (ew as usize) / 2),
+        );
+        let bitstream = encoder.encode(&yuv).context("OpenH264 encode")?;
+        let is_idr = matches!(bitstream.frame_type(), FrameType::IDR | FrameType::I);
+        let bytes = bitstream.to_vec();
+        Ok((is_idr, bytes, ew, eh))
+    }
+}
+
+/// Stateful OpenH264 decoder outputting tightly packed RGBA8888 frames.
+pub struct H264Decoder {
+    decoder: OpenH264Decoder,
+}
+
+impl H264Decoder {
+    pub fn new() -> Result<Self> {
+        let decoder = OpenH264Decoder::new().context("initialize OpenH264 decoder")?;
+        Ok(Self { decoder })
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.decoder = OpenH264Decoder::new().context("reset OpenH264 decoder")?;
+        Ok(())
+    }
+
+    pub fn decode_to_rgba(&mut self, annex_b: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        let maybe_yuv = self.decoder.decode(annex_b).context("OpenH264 decode")?;
+        let Some(yuv) = maybe_yuv else {
+            return Ok(None);
+        };
+        let (w, h) = yuv.dimensions();
+        let (ys, us, vs) = yuv.strides();
+        let mut rgba = Vec::new();
+        i420_to_rgba(yuv.y(), yuv.u(), yuv.v(), ys, us, vs, w, h, &mut rgba);
+        Ok(Some((w as u32, h as u32, rgba)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h264_inter_frame_encode_decode_roundtrip() {
+        let w = 160u32;
+        let h = 120u32;
+        let mut enc = H264Encoder::new();
+        let mut dec = H264Decoder::new().unwrap();
+
+        let mut base = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let checker = ((x / 16 + y / 16) % 2) == 0;
+                base[idx] = if checker { 210 } else { 40 }; // B
+                base[idx + 1] = if checker { 60 } else { 190 }; // G
+                base[idx + 2] = if checker { 30 } else { 60 }; // R
+                base[idx + 3] = 255;
+            }
+        }
+
+        let mut idr_size = 0usize;
+        let mut inter_sizes = Vec::new();
+        let mut last_rgba = Vec::new();
+
+        for frame_idx in 0..5u32 {
+            let mut frame = base.clone();
+            // Small moving patch on subsequent frames
+            let px0 = 20 + frame_idx * 4;
+            let py0 = 20;
+            for y in py0..py0 + 16 {
+                for x in px0..px0 + 16 {
+                    let idx = ((y * w + x) * 4) as usize;
+                    frame[idx] = 30;
+                    frame[idx + 1] = 220;
+                    frame[idx + 2] = 240;
+                    frame[idx + 3] = 255;
+                }
+            }
+            let (is_idr, bytes, ew, eh) = enc
+                .encode_bgra(&frame, w, h, 75, 30, frame_idx == 0)
+                .unwrap();
+            assert_eq!((ew, eh), (w, h));
+            assert!(!bytes.is_empty());
+            if frame_idx == 0 {
+                assert!(is_idr, "first frame must be IDR");
+                idr_size = bytes.len();
+            } else {
+                assert!(!is_idr, "subsequent frames should be inter-predicted P-frames");
+                inter_sizes.push(bytes.len());
+            }
+
+            if let Some((dw, dh, rgba)) = dec.decode_to_rgba(&bytes).unwrap() {
+                assert_eq!((dw, dh), (w, h));
+                last_rgba = rgba;
+            }
+        }
+
+        assert!(!last_rgba.is_empty(), "expected decoded H.264 RGBA frame");
+        let avg_inter = inter_sizes.iter().sum::<usize>() / inter_sizes.len();
+        assert!(
+            avg_inter < idr_size,
+            "expected inter frames (avg {avg_inter}B) smaller than IDR ({idr_size}B)"
+        );
+        // Check a background pixel at (2, 2) where checker is true: R low, B high
+        assert!(last_rgba[2] > 150, "expected high B channel, got {}", last_rgba[2]);
+        assert!(last_rgba[0] < 100, "expected low R channel, got {}", last_rgba[0]);
+    }
 
     #[test]
     fn encode_and_decode_roundtrip_100_and_50_percent() {

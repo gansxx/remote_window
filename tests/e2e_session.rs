@@ -1,7 +1,8 @@
 use remote_window::audio::SyntheticAudioCapturer;
 use remote_window::capture::SyntheticCapturer;
 use remote_window::client::{ClientHandle, ClientState};
-use remote_window::host::{AudioCapturerFactory, CapturerFactory, HostConfig, HostHandle};
+use remote_window::host::{AudioCapturerFactory, CapturerFactory, HostConfig, HostHandle, OrderedInputBuffer};
+use remote_window::diagnostics;
 use remote_window::protocol::{ClientMessage, InputEvent, StreamConfig};
 use remote_window::transport::udp::probe_udp_host;
 use remote_window::transport::Endpoint;
@@ -139,7 +140,7 @@ fn end_to_end_udp_v4_auth_fec_dirty_rect_audio_mouse_and_passwordless_reconnect(
                     assert!(frame.capture_width > 0 && frame.capture_height > 0);
                     assert!(frame.width > 0 && frame.height > 0);
                     assert_eq!(
-                        frame.bgra.len(),
+                        frame.rgba.len(),
                         (frame.width as usize) * (frame.height as usize) * 4
                     );
                     got_frame = true;
@@ -153,6 +154,7 @@ fn end_to_end_udp_v4_auth_fec_dirty_rect_audio_mouse_and_passwordless_reconnect(
                 }
                 if got_frame && got_pong && got_audio && stats.total_video_frames >= 5 {
                     assert_eq!(stats.protocol_label, "UDP v4");
+                    assert_eq!(stats.codec_mode, "H264");
                     assert!(stats.link_info.mode_label.contains("UDP"));
                     assert!((0.0..=100.0).contains(&stats.loss_rate_pct));
                     assert!(stats.total_rx_bytes > 0);
@@ -173,12 +175,18 @@ fn end_to_end_udp_v4_auth_fec_dirty_rect_audio_mouse_and_passwordless_reconnect(
     );
 
     let first_stats = client.stats();
+    assert_eq!(first_stats.codec_mode, "H264");
     let issued_token = first_stats
         .issued_trust_token
         .clone()
         .expect("expected issued trust token on first password login");
     let log_entry = client.build_session_log_entry(&listen_addr);
     assert!(log_entry.total_rx_bytes > 0 && log_entry.total_tx_bytes > 0);
+    assert_eq!(log_entry.codec_mode, "H264");
+    assert!(
+        !diagnostics::recent_events(50).is_empty(),
+        "expected diagnostics events recorded during E2E session"
+    );
 
     client.disconnect();
     std::thread::sleep(Duration::from_millis(150));
@@ -221,4 +229,64 @@ fn end_to_end_udp_v4_auth_fec_dirty_rect_audio_mouse_and_passwordless_reconnect(
 
     token_client.disconnect();
     host.stop();
+}
+
+#[test]
+fn ordered_input_buffer_delivers_out_of_order_key_events_in_sequence() {
+    let mut buf = OrderedInputBuffer::new();
+    let t0 = Instant::now();
+    // Simulate KeyUp(seq=2) arriving before KeyDown(seq=1)
+    let (ready2, _) = buf.push(
+        2,
+        InputEvent::Key {
+            vk: 0x41,
+            pressed: false,
+        },
+        t0,
+    );
+    assert!(ready2.is_empty(), "seq=2 must wait for seq=1");
+    assert_eq!(buf.reorder_count, 1);
+
+    let (ready1, _) = buf.push(
+        1,
+        InputEvent::Key {
+            vk: 0x41,
+            pressed: true,
+        },
+        t0 + Duration::from_millis(5),
+    );
+    assert_eq!(ready1.len(), 2);
+    assert_eq!(
+        ready1[0],
+        InputEvent::Key {
+            vk: 0x41,
+            pressed: true
+        }
+    );
+    assert_eq!(
+        ready1[1],
+        InputEvent::Key {
+            vk: 0x41,
+            pressed: false
+        }
+    );
+
+    // Simulate seq=3 lost forever; seq=4 arrives and flushes after 40ms timeout
+    let (ready4, _) = buf.push(
+        4,
+        InputEvent::Key {
+            vk: 0x42,
+            pressed: true,
+        },
+        t0 + Duration::from_millis(10),
+    );
+    assert!(ready4.is_empty());
+    let flushed = buf.flush_timed_out(Duration::from_millis(40), t0 + Duration::from_millis(55));
+    assert_eq!(
+        flushed,
+        vec![InputEvent::Key {
+            vk: 0x42,
+            pressed: true
+        }]
+    );
 }

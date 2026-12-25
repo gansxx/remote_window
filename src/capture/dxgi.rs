@@ -1,4 +1,5 @@
 use super::{CaptureEngine, CaptureError, CaptureOutcome, CapturedFrame, ScreenCapturer};
+use crate::diagnostics;
 use windows::core::Interface;
 use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
 use windows::Win32::Graphics::Direct3D::{
@@ -23,6 +24,7 @@ pub struct DxgiCapturer {
     staging: Option<ID3D11Texture2D>,
     width: u32,
     height: u32,
+    post_recreate_black_guard: u8,
 }
 
 struct FrameReleaseGuard(IDXGIOutputDuplication);
@@ -113,6 +115,7 @@ impl DxgiCapturer {
                 staging: None,
                 width,
                 height,
+                post_recreate_black_guard: 3,
             })
         }
     }
@@ -185,7 +188,7 @@ impl ScreenCapturer for DxgiCapturer {
 
             let _release_guard = FrameReleaseGuard(self.duplication.clone());
 
-            if frame_info.LastPresentTime == 0 {
+            if frame_info.LastPresentTime == 0 || frame_info.AccumulatedFrames == 0 {
                 return Ok(CaptureOutcome::NoChange);
             }
 
@@ -229,6 +232,26 @@ impl ScreenCapturer for DxgiCapturer {
                 dst_row.copy_from_slice(src_row);
             }
 
+            if self.post_recreate_black_guard > 0 {
+                let attempt = 4 - self.post_recreate_black_guard;
+                self.post_recreate_black_guard -= 1;
+                if is_sampled_frame_all_black(&bgra, width, height) {
+                    diagnostics::record_event(
+                        "flicker",
+                        "warn",
+                        "black_frame_skipped",
+                        "Skipped initial all-black frame after DXGI initialization/recreate",
+                        serde_json::json!({
+                            "attempt": attempt,
+                            "width": width,
+                            "height": height,
+                        }),
+                    );
+                    return Ok(CaptureOutcome::NoChange);
+                }
+                self.post_recreate_black_guard = 0;
+            }
+
             Ok(CaptureOutcome::Frame(CapturedFrame {
                 width,
                 height,
@@ -244,4 +267,22 @@ impl ScreenCapturer for DxgiCapturer {
     fn engine(&self) -> CaptureEngine {
         CaptureEngine::Dxgi
     }
+}
+
+fn is_sampled_frame_all_black(bgra: &[u8], width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
+        return true;
+    }
+    let grid = 8u32;
+    for gy in 0..grid {
+        let y = ((gy * 2 + 1) * height) / (grid * 2);
+        for gx in 0..grid {
+            let x = ((gx * 2 + 1) * width) / (grid * 2);
+            let idx = ((y * width + x) * 4) as usize;
+            if bgra[idx] != 0 || bgra[idx + 1] != 0 || bgra[idx + 2] != 0 {
+                return false;
+            }
+        }
+    }
+    true
 }

@@ -25,6 +25,10 @@ pub const AUDIO_CODEC_ADPCM: u8 = 1;
 
 pub const FRAME_KIND_KEYFRAME: u8 = 0;
 pub const FRAME_KIND_DIRTY_RECT: u8 = 1;
+pub const FRAME_KIND_H264_IDR: u8 = 2;
+pub const FRAME_KIND_H264_INTER: u8 = 3;
+
+pub const UDP_FLAG_SUPPORT_H264: u8 = 0x01;
 
 pub const ACK_CHANNEL_INPUT: u8 = 0;
 pub const ACK_CHANNEL_CONTROL: u8 = 1;
@@ -633,7 +637,9 @@ impl UdpPacket {
     }
 }
 
-/// Metadata + JPEG bytes inside a reassembled video frame payload.
+/// Metadata + compressed video bytes inside a reassembled video frame payload.
+/// For `FRAME_KIND_KEYFRAME` / `FRAME_KIND_DIRTY_RECT`, `jpeg_data` holds JPEG bytes.
+/// For `FRAME_KIND_H264_IDR` / `FRAME_KIND_H264_INTER`, `jpeg_data` holds Annex-B H.264 bitstream bytes.
 #[derive(Debug, Clone)]
 pub struct DecodedVideoPayload {
     pub frame_kind: u8,

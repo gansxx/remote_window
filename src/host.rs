@@ -5,19 +5,23 @@ use crate::auth::{generate_nonce, generate_random_hex_token, verify_auth_respons
 use crate::capture::{
     AutoCapturer, CaptureEngine, CaptureError, CaptureOutcome, CapturedFrame, ScreenCapturer,
 };
-use crate::codec::{compute_dirty_rect, downscale_bgra, encode_bgra_rect_to_jpeg, encode_scaled_bgra_to_jpeg, DirtyRect};
+use crate::codec::{
+    compute_dirty_rect, downscale_bgra, encode_bgra_rect_to_jpeg, encode_scaled_bgra_to_jpeg,
+    DirtyRect, H264Encoder,
+};
+use crate::diagnostics;
 use crate::input::InputInjector;
 use crate::privacy::{lock_workstation, PrivacyCurtain};
 use crate::protocol::{
     encode_video_frame_payload, split_video_shards_with_fec, u16_to_norm, AuthKind, ControlCmd,
     InputEvent, StreamConfig, UdpPacket, UdpPayload, ACK_CHANNEL_CONTROL, ACK_CHANNEL_INPUT,
-    AUDIO_CODEC_ADPCM, FRAME_KIND_DIRTY_RECT, FRAME_KIND_KEYFRAME, PROTOCOL_VERSION,
-    UDP_VIDEO_SHARD_PAYLOAD,
+    AUDIO_CODEC_ADPCM, FRAME_KIND_DIRTY_RECT, FRAME_KIND_H264_IDR, FRAME_KIND_H264_INTER,
+    FRAME_KIND_KEYFRAME, PROTOCOL_VERSION, UDP_FLAG_SUPPORT_H264, UDP_VIDEO_SHARD_PAYLOAD,
 };
 use crate::settings::AppSettings;
 use crate::transport::udp::configure_udp_socket_buffers;
 use crate::transport::{classify_link_type, LinkInfo};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,6 +61,9 @@ pub struct HostStatus {
     pub audio_active: bool,
     pub audio_kbps: f32,
     pub privacy_screen_active: bool,
+    pub codec_mode: String,
+    pub dxgi_recreate_count: u64,
+    pub gdi_fallback_count: u64,
     pub last_error: Option<String>,
 }
 
@@ -474,6 +481,7 @@ async fn run_host(
                                     link_info.mode_label
                                 );
 
+                                let supports_h264 = (pkt.flags & UDP_FLAG_SUPPORT_H264) != 0;
                                 let (pkt_tx, pkt_rx) = mpsc::channel::<UdpPacket>(512);
                                 active_session = Some(ActivePeerSession {
                                     peer,
@@ -500,6 +508,7 @@ async fn run_host(
                                         peer,
                                         sid,
                                         initial_config.sanitized(),
+                                        supports_h264,
                                         pkt_rx,
                                         cap_f,
                                         aud_f,
@@ -647,12 +656,120 @@ impl ReliableDeduper {
     }
 }
 
+/// Short-window ordered buffer for reliable input events (`ACK_CHANNEL_INPUT`).
+/// Prevents UDP retransmission reordering from flipping `KeyDown`/`KeyUp` or long-press states.
+pub struct OrderedInputBuffer {
+    next_seq: u32,
+    seen_set: HashSet<u32>,
+    order: VecDeque<u32>,
+    max_seq: u32,
+    pending: BTreeMap<u32, (InputEvent, Instant)>,
+    pub reorder_count: u64,
+}
+
+impl Default for OrderedInputBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrderedInputBuffer {
+    pub fn new() -> Self {
+        Self {
+            next_seq: 1,
+            seen_set: HashSet::new(),
+            order: VecDeque::new(),
+            max_seq: 0,
+            pending: BTreeMap::new(),
+            reorder_count: 0,
+        }
+    }
+
+    /// Inserts an incoming input event and returns `(ready_events_in_order, ack_mask)`.
+    pub fn push(&mut self, seq: u32, event: InputEvent, now: Instant) -> (Vec<InputEvent>, u32) {
+        self.max_seq = self.max_seq.max(seq);
+        if seq == 0 || self.seen_set.contains(&seq) {
+            return (Vec::new(), self.build_mask());
+        }
+        self.seen_set.insert(seq);
+        self.order.push_back(seq);
+        while self.order.len() > 128 {
+            if let Some(old) = self.order.pop_front() {
+                self.seen_set.remove(&old);
+            }
+        }
+        let mask = self.build_mask();
+
+        if seq < self.next_seq {
+            // Already skipped past this sequence number.
+            return (Vec::new(), mask);
+        }
+
+        let mut ready = Vec::new();
+        if seq == self.next_seq {
+            ready.push(event);
+            self.next_seq = self.next_seq.wrapping_add(1).max(1);
+            while let Some((ev, _)) = self.pending.remove(&self.next_seq) {
+                ready.push(ev);
+                self.next_seq = self.next_seq.wrapping_add(1).max(1);
+            }
+        } else {
+            self.reorder_count += 1;
+            self.pending.insert(seq, (event, now));
+        }
+        (ready, mask)
+    }
+
+    /// Skips missing gaps if the oldest buffered out-of-order input has waited >= `max_wait`.
+    pub fn flush_timed_out(&mut self, max_wait: Duration, now: Instant) -> Vec<InputEvent> {
+        let mut ready = Vec::new();
+        loop {
+            let Some((&first_seq, &(_, ts))) = self.pending.iter().next() else {
+                break;
+            };
+            if now.duration_since(ts) < max_wait {
+                break;
+            }
+            let skipped_from = self.next_seq;
+            self.next_seq = first_seq;
+            diagnostics::record_event(
+                "input",
+                "warn",
+                "input_reorder",
+                format!("Skipped missing input seq gap {skipped_from}..{first_seq} after timeout"),
+                serde_json::json!({
+                    "expected_seq": skipped_from,
+                    "jumped_to_seq": first_seq,
+                    "reorder_count": self.reorder_count,
+                }),
+            );
+            while let Some((ev, _)) = self.pending.remove(&self.next_seq) {
+                ready.push(ev);
+                self.next_seq = self.next_seq.wrapping_add(1).max(1);
+            }
+        }
+        ready
+    }
+
+    fn build_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for bit in 0..32u32 {
+            let s = self.max_seq.saturating_sub(bit + 1);
+            if s > 0 && self.seen_set.contains(&s) {
+                mask |= 1u32 << bit;
+            }
+        }
+        mask
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_udp_session(
     socket: Arc<UdpSocket>,
     peer: SocketAddr,
     session_id: u32,
     initial_config: StreamConfig,
+    supports_h264: bool,
     mut pkt_rx: mpsc::Receiver<UdpPacket>,
     capturer_factory: CapturerFactory,
     audio_factory: AudioCapturerFactory,
@@ -665,8 +782,11 @@ async fn run_udp_session(
     let fec_group_size = Arc::new(AtomicU8::new(0));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let session_stop = Arc::new(AtomicBool::new(false));
+    let codec_label = if supports_h264 { "H264" } else { "JPEG" };
 
-    let (frame_tx, mut frame_rx) = watch::channel::<Option<(u32, Vec<UdpPacket>)>>(None);
+    // Bounded depth-1 handoff channel ensures capture never overwrites an unsent frame
+    // and never advances the H.264 / Dirty-Rect reference state for dropped frames.
+    let (frame_tx, mut frame_rx) = mpsc::channel::<(u32, Vec<UdpPacket>)>(1);
     let (audio_tx, mut audio_rx) = mpsc::channel::<UdpPacket>(8);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<UdpPacket>(64);
 
@@ -674,6 +794,7 @@ async fn run_udp_session(
         let mut st = status.lock().unwrap();
         st.effective_quality = initial_config.jpeg_quality;
         st.fec_group_size = 0;
+        st.codec_mode = codec_label.to_string();
     }
 
     let cap_stop = Arc::clone(&session_stop);
@@ -689,6 +810,7 @@ async fn run_udp_session(
             run_capture_loop(
                 cap_stop,
                 session_id,
+                supports_h264,
                 cap_cfg,
                 cap_q,
                 cap_fps,
@@ -718,9 +840,10 @@ async fn run_udp_session(
         })
         .ok();
 
-    // Priority UDP Writer + Shard Pacer task: P1 Control/Ack/Pong > P2 Audio > P3 Video Shards.
+    // Priority UDP Writer + Microsecond Shard Pacer task: P1 Control/Ack/Pong > P2 Audio > P3 Video Shards.
     let writer_sock = Arc::clone(&socket);
     let writer_stop = Arc::clone(&session_stop);
+    let writer_fps = Arc::clone(&effective_fps);
     let writer_task = tokio::spawn(async move {
         let send_pkt = |pkt: &UdpPacket| {
             let sock = Arc::clone(&writer_sock);
@@ -741,14 +864,25 @@ async fn run_udp_session(
                 Some(aud) = audio_rx.recv() => {
                     send_pkt(&aud).await;
                 }
-                changed = frame_rx.changed() => {
-                    if changed.is_err() || writer_stop.load(Ordering::Relaxed) {
+                maybe_frame = frame_rx.recv() => {
+                    let Some((_frame_seq, shards)) = maybe_frame else {
+                        break;
+                    };
+                    if writer_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let maybe = frame_rx.borrow_and_update().clone();
-                    let Some((_frame_seq, shards)) = maybe else {
-                        continue;
+                    let total_shards = shards.len();
+                    let fps = writer_fps.load(Ordering::Relaxed).clamp(5, 60) as u64;
+                    let frame_interval_us = 1_000_000u64 / fps;
+                    let spread_us = (frame_interval_us / 2).clamp(1000, 8000);
+                    let batches = total_shards.div_ceil(2) as u64;
+                    let batch_pace_us = if total_shards > 4 && batches > 1 {
+                        spread_us / batches
+                    } else {
+                        0
                     };
+                    let frame_start = Instant::now();
+
                     for (idx, shard) in shards.iter().enumerate() {
                         if writer_stop.load(Ordering::Relaxed) {
                             break;
@@ -761,9 +895,20 @@ async fn run_udp_session(
                             send_pkt(&aud).await;
                         }
                         send_pkt(shard).await;
-                        // Yield periodically without sleeping on Windows 15.6ms timer ticks
-                        if (idx + 1) % 16 == 0 && idx + 1 < shards.len() {
-                            tokio::task::yield_now().await;
+
+                        // Smooth microsecond pacing in batches of 2 without hitting Windows 15.6ms sleep ticks
+                        if batch_pace_us > 0 && (idx + 1) % 2 == 0 && idx + 1 < total_shards {
+                            let batch_idx = ((idx + 1) / 2) as u64;
+                            let target = frame_start + Duration::from_micros(batch_idx * batch_pace_us);
+                            while Instant::now() < target {
+                                while let Ok(ctrl) = ctrl_rx.try_recv() {
+                                    send_pkt(&ctrl).await;
+                                }
+                                while let Ok(aud) = audio_rx.try_recv() {
+                                    send_pkt(&aud).await;
+                                }
+                                tokio::task::yield_now().await;
+                            }
                         }
                     }
                 }
@@ -774,19 +919,25 @@ async fn run_udp_session(
     let mut injector = InputInjector::new();
     let mut privacy_curtain = PrivacyCurtain::new();
     let mut adaptive = AdaptiveController::new(initial_config);
-    let mut input_dedup = ReliableDeduper::new();
+    let mut input_order = OrderedInputBuffer::new();
     let mut ctrl_dedup = ReliableDeduper::new();
     let mut last_abs_seq = 0u32;
     let mut last_rel_seq = 0u32;
     let mut ctrl_out_seq = 0u32;
     let mut last_client_activity = Instant::now();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut input_flush_tick = tokio::time::interval(Duration::from_millis(15));
 
     loop {
         tokio::select! {
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() {
                     break;
+                }
+            }
+            _ = input_flush_tick.tick() => {
+                for ev in input_order.flush_timed_out(Duration::from_millis(40), Instant::now()) {
+                    injector.apply(&ev);
                 }
             }
             _ = idle_tick.tick() => {
@@ -825,9 +976,9 @@ async fn run_udp_session(
                         }
                     }
                     UdpPayload::InputReliable { event } => {
-                        let (is_new, mask) = input_dedup.accept(pkt.seq);
-                        if is_new {
-                            injector.apply(&event);
+                        let (ready, mask) = input_order.push(pkt.seq, event, Instant::now());
+                        for ev in ready {
+                            injector.apply(&ev);
                         }
                         let _ = ctrl_tx.try_send(UdpPacket {
                             flags: 0,
@@ -949,12 +1100,13 @@ async fn run_udp_session(
 fn run_capture_loop(
     stop: Arc<AtomicBool>,
     session_id: u32,
+    supports_h264: bool,
     runtime_cfg: Arc<Mutex<StreamConfig>>,
     effective_quality: Arc<AtomicU8>,
     effective_fps: Arc<AtomicU8>,
     fec_group_size: Arc<AtomicU8>,
     force_keyframe: Arc<AtomicBool>,
-    frame_tx: watch::Sender<Option<(u32, Vec<UdpPacket>)>>,
+    frame_tx: mpsc::Sender<(u32, Vec<UdpPacket>)>,
     status: Arc<Mutex<HostStatus>>,
     capturer_factory: CapturerFactory,
 ) {
@@ -967,10 +1119,17 @@ fn run_capture_loop(
         }
     };
 
+    let mut h264_encoder = if supports_h264 {
+        Some(H264Encoder::new())
+    } else {
+        None
+    };
+
     {
         let mut st = status.lock().unwrap();
         st.capture_engine = Some(capturer.engine());
         st.screen_size = capturer.dimensions();
+        st.codec_mode = if supports_h264 { "H264" } else { "JPEG" }.to_string();
     }
 
     let mut frame_seq = 0u32;
@@ -982,6 +1141,7 @@ fn run_capture_loop(
     let mut frames_since_keyframe = 0u32;
     let mut last_scale = runtime_cfg.lock().unwrap().scale_percent;
     let mut last_quality = effective_quality.load(Ordering::Relaxed);
+    let mut active_force_idr = true;
 
     while !stop.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
@@ -998,7 +1158,20 @@ fn run_capture_loop(
         let interval = Duration::from_secs_f64(1.0 / (eff_fps.max(1) as f64));
         let wait_ms = interval.as_millis().clamp(10, 100) as u32;
 
-        let forced = force_keyframe.swap(false, Ordering::AcqRel) || scale_changed;
+        if force_keyframe.swap(false, Ordering::AcqRel) || scale_changed {
+            active_force_idr = true;
+        }
+
+        // Backpressure check: do not encode (and do not advance reference frame!)
+        // until the writer task has taken the previous frame for paced transmission.
+        if frame_tx.capacity() == 0 {
+            if frame_tx.is_closed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
         let mut raw_to_process: Option<CapturedFrame> = None;
         match capturer.capture(wait_ms) {
             Ok(CaptureOutcome::Frame(frame)) => {
@@ -1006,7 +1179,7 @@ fn run_capture_loop(
                 raw_to_process = Some(frame);
             }
             Ok(CaptureOutcome::NoChange) => {
-                if forced || quality_changed {
+                if active_force_idr || quality_changed {
                     raw_to_process = last_raw_frame.clone();
                 }
             }
@@ -1032,86 +1205,179 @@ fn run_capture_loop(
                 .as_ref()
                 .is_some_and(|(pw, ph, _)| *pw == ew && *ph == eh);
 
-            let dirty_opt = if !prev_dims_match || forced || frames_since_keyframe >= 120 {
-                Some((FRAME_KIND_KEYFRAME, DirtyRect { x: 0, y: 0, w: ew as u16, h: eh as u16 }))
+            let has_change = if !prev_dims_match || active_force_idr || quality_changed {
+                true
             } else if let Some((_, _, ref prev_buf)) = prev_scaled_bgra {
-                if let Some(rect) = compute_dirty_rect(prev_buf, &scaled_bgra, ew, eh) {
-                    let full_area = (ew as u64) * (eh as u64);
-                    if rect.area() * 100 >= full_area * 55 {
-                        Some((FRAME_KIND_KEYFRAME, DirtyRect { x: 0, y: 0, w: ew as u16, h: eh as u16 }))
-                    } else {
-                        Some((FRAME_KIND_DIRTY_RECT, rect))
-                    }
-                } else if quality_changed {
-                    Some((FRAME_KIND_KEYFRAME, DirtyRect { x: 0, y: 0, w: ew as u16, h: eh as u16 }))
-                } else {
-                    None
-                }
+                compute_dirty_rect(prev_buf, &scaled_bgra, ew, eh).is_some()
             } else {
-                Some((FRAME_KIND_KEYFRAME, DirtyRect { x: 0, y: 0, w: ew as u16, h: eh as u16 }))
+                true
             };
 
-            if let Some((frame_kind, rect)) = dirty_opt {
-                let jpeg_res = if frame_kind == FRAME_KIND_KEYFRAME {
-                    encode_scaled_bgra_to_jpeg(&scaled_bgra, ew, eh, eff_q)
+            if has_change {
+                let encoded_opt = if let Some(enc) = h264_encoder.as_mut() {
+                    let need_idr = !prev_dims_match || active_force_idr || frames_since_keyframe >= 180;
+                    match enc.encode_bgra(&scaled_bgra, ew, eh, eff_q, eff_fps, need_idr) {
+                        Ok((is_idr, bytes, enc_w, enc_h)) => {
+                            active_force_idr = false;
+                            let fk = if is_idr {
+                                FRAME_KIND_H264_IDR
+                            } else {
+                                FRAME_KIND_H264_INTER
+                            };
+                            Some((
+                                fk,
+                                enc_w,
+                                enc_h,
+                                DirtyRect {
+                                    x: 0,
+                                    y: 0,
+                                    w: enc_w as u16,
+                                    h: enc_h as u16,
+                                },
+                                bytes,
+                            ))
+                        }
+                        Err(err) => {
+                            log::warn!("H.264 encode error, falling back to JPEG frame: {err}");
+                            diagnostics::record_event(
+                                "codec",
+                                "error",
+                                "h264_encode_error",
+                                format!("H.264 encode failed: {err}"),
+                                serde_json::json!({ "width": ew, "height": eh }),
+                            );
+                            None
+                        }
+                    }
                 } else {
-                    encode_bgra_rect_to_jpeg(&scaled_bgra, ew, eh, rect, eff_q)
+                    let dirty_opt = if !prev_dims_match || active_force_idr || frames_since_keyframe >= 120 {
+                        Some((
+                            FRAME_KIND_KEYFRAME,
+                            DirtyRect {
+                                x: 0,
+                                y: 0,
+                                w: ew as u16,
+                                h: eh as u16,
+                            },
+                        ))
+                    } else if let Some((_, _, ref prev_buf)) = prev_scaled_bgra {
+                        if let Some(rect) = compute_dirty_rect(prev_buf, &scaled_bgra, ew, eh) {
+                            let full_area = (ew as u64) * (eh as u64);
+                            if rect.area() * 100 >= full_area * 55 {
+                                Some((
+                                    FRAME_KIND_KEYFRAME,
+                                    DirtyRect {
+                                        x: 0,
+                                        y: 0,
+                                        w: ew as u16,
+                                        h: eh as u16,
+                                    },
+                                ))
+                            } else {
+                                Some((FRAME_KIND_DIRTY_RECT, rect))
+                            }
+                        } else if quality_changed {
+                            Some((
+                                FRAME_KIND_KEYFRAME,
+                                DirtyRect {
+                                    x: 0,
+                                    y: 0,
+                                    w: ew as u16,
+                                    h: eh as u16,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some((
+                            FRAME_KIND_KEYFRAME,
+                            DirtyRect {
+                                x: 0,
+                                y: 0,
+                                w: ew as u16,
+                                h: eh as u16,
+                            },
+                        ))
+                    };
+
+                    if let Some((fk, rect)) = dirty_opt {
+                        let jpeg_res = if fk == FRAME_KIND_KEYFRAME {
+                            encode_scaled_bgra_to_jpeg(&scaled_bgra, ew, eh, eff_q)
+                        } else {
+                            encode_bgra_rect_to_jpeg(&scaled_bgra, ew, eh, rect, eff_q)
+                        };
+                        match jpeg_res {
+                            Ok(jpeg_data) => {
+                                active_force_idr = false;
+                                Some((fk, ew, eh, rect, jpeg_data))
+                            }
+                            Err(err) => {
+                                log::warn!("JPEG encode error: {err}");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
                 };
 
-                match jpeg_res {
-                    Ok(jpeg_data) => {
-                        frame_seq = frame_seq.wrapping_add(1).max(1);
-                        if frame_kind == FRAME_KIND_KEYFRAME {
-                            frames_since_keyframe = 0;
-                        } else {
-                            frames_since_keyframe += 1;
-                        }
+                if let Some((frame_kind, out_w, out_h, rect, bitstream)) = encoded_opt {
+                    let next_seq = frame_seq.wrapping_add(1).max(1);
+                    let payload = encode_video_frame_payload(
+                        frame_kind,
+                        eff_q,
+                        frame.width,
+                        frame.height,
+                        out_w,
+                        out_h,
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        &bitstream,
+                    );
+                    let shard_tuples = split_video_shards_with_fec(
+                        &payload,
+                        UDP_VIDEO_SHARD_PAYLOAD,
+                        fec_gsz,
+                    );
+                    let wire_bytes: usize = shard_tuples.iter().map(|t| t.4.len() + 18).sum();
+                    let shards: Vec<UdpPacket> = shard_tuples
+                        .into_iter()
+                        .map(|(shard_idx, data_shards, parity_shards, gsz, data)| UdpPacket {
+                            flags: 0,
+                            session_id,
+                            seq: next_seq,
+                            payload: UdpPayload::VideoShard {
+                                shard_idx,
+                                data_shards,
+                                parity_shards,
+                                fec_group_size: gsz,
+                                data,
+                            },
+                        })
+                        .collect();
 
-                        let payload = encode_video_frame_payload(
-                            frame_kind,
-                            eff_q,
-                            frame.width,
-                            frame.height,
-                            ew,
-                            eh,
-                            rect.x,
-                            rect.y,
-                            rect.w,
-                            rect.h,
-                            &jpeg_data,
-                        );
-                        let shard_tuples = split_video_shards_with_fec(
-                            &payload,
-                            UDP_VIDEO_SHARD_PAYLOAD,
-                            fec_gsz,
-                        );
-                        let wire_bytes: usize = shard_tuples.iter().map(|t| t.4.len() + 18).sum();
-                        let shards: Vec<UdpPacket> = shard_tuples
-                            .into_iter()
-                            .map(|(shard_idx, data_shards, parity_shards, gsz, data)| UdpPacket {
-                                flags: 0,
-                                session_id,
-                                seq: frame_seq,
-                                payload: UdpPayload::VideoShard {
-                                    shard_idx,
-                                    data_shards,
-                                    parity_shards,
-                                    fec_group_size: gsz,
-                                    data,
-                                },
-                            })
-                            .collect();
-
-                        if frame_tx.send(Some((frame_seq, shards))).is_err() {
-                            break;
+                    match frame_tx.try_send((next_seq, shards)) {
+                        Ok(()) => {
+                            frame_seq = next_seq;
+                            if frame_kind == FRAME_KIND_KEYFRAME || frame_kind == FRAME_KIND_H264_IDR {
+                                frames_since_keyframe = 0;
+                            } else {
+                                frames_since_keyframe += 1;
+                            }
+                            prev_scaled_bgra = Some((ew, eh, scaled_bgra));
+                            status.lock().unwrap().last_error = None;
+                            frames_in_window += 1;
+                            bytes_in_window += wire_bytes;
                         }
-                        prev_scaled_bgra = Some((ew, eh, scaled_bgra));
-                        status.lock().unwrap().last_error = None;
-                        frames_in_window += 1;
-                        bytes_in_window += wire_bytes;
-                    }
-                    Err(err) => {
-                        log::warn!("JPEG encode error: {err}");
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            if frame_kind == FRAME_KIND_KEYFRAME || frame_kind == FRAME_KIND_H264_IDR {
+                                active_force_idr = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1120,11 +1386,14 @@ fn run_capture_loop(
         let elapsed_win = window_start.elapsed();
         if elapsed_win >= Duration::from_secs(1) {
             let secs = elapsed_win.as_secs_f32().max(0.001);
+            let (dxgi_rec, gdi_fb) = capturer.capture_stats();
             let mut st = status.lock().unwrap();
             st.capture_engine = Some(capturer.engine());
             st.screen_size = capturer.dimensions();
             st.fps = (frames_in_window as f32) / secs;
             st.kbps = (bytes_in_window as f32) / 1024.0 / secs;
+            st.dxgi_recreate_count = dxgi_rec;
+            st.gdi_fallback_count = gdi_fb;
             frames_in_window = 0;
             bytes_in_window = 0;
             window_start = Instant::now();

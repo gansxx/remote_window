@@ -42,18 +42,35 @@ function maxTagSemver() {
 
 const cargoPath = path.resolve("Cargo.toml");
 const cargoLockPath = path.resolve("Cargo.lock");
-const gradlePath = path.resolve("android/app/build.gradle.kts");
+const flutterPubspecPath = path.resolve("flutter_app/pubspec.yaml");
+const flutterGradlePath = path.resolve("flutter_app/android/app/build.gradle.kts");
+const legacyGradlePath = path.resolve("android/app/build.gradle.kts");
 const winuiCsprojPath = path.resolve("winui/RemoteWindow.WinUI/RemoteWindow.WinUI.csproj");
 
 const cargoText = fs.readFileSync(cargoPath, "utf8");
 const cargoMatch = cargoText.match(/^version\s*=\s*"([^"]+)"/m);
 const cargoVer = cargoMatch ? parseSemver(cargoMatch[1]) : [0, 1, 0];
 
-const gradleText = fs.readFileSync(gradlePath, "utf8");
-const gradleVerMatch = gradleText.match(/versionName\s*=\s*"([^"]+)"/);
-const gradleCodeMatch = gradleText.match(/versionCode\s*=\s*(\d+)/);
-const gradleVer = gradleVerMatch ? parseSemver(gradleVerMatch[1]) : [0, 1, 0];
-const currentCode = gradleCodeMatch ? Number(gradleCodeMatch[1]) : 1;
+let flutterVer = null;
+let flutterCode = 0;
+if (fs.existsSync(flutterPubspecPath)) {
+  const pubText = fs.readFileSync(flutterPubspecPath, "utf8");
+  const pm = pubText.match(/^version:\s*([^\s+]+)(?:\+(\d+))?/m);
+  if (pm) {
+    flutterVer = parseSemver(pm[1]);
+    flutterCode = pm[2] ? Number(pm[2]) : 0;
+  }
+}
+
+let legacyGradleVer = null;
+let legacyGradleCode = 0;
+if (fs.existsSync(legacyGradlePath)) {
+  const gt = fs.readFileSync(legacyGradlePath, "utf8");
+  const gvm = gt.match(/versionName\s*=\s*"([^"]+)"/);
+  const gcm = gt.match(/versionCode\s*=\s*(\d+)/);
+  legacyGradleVer = gvm ? parseSemver(gvm[1]) : null;
+  legacyGradleCode = gcm ? Number(gcm[1]) : 0;
+}
 
 let nextSemver;
 if (forcedVersion) {
@@ -62,7 +79,7 @@ if (forcedVersion) {
     throw new Error(`Invalid --set-version value: ${forcedVersion}`);
   }
 } else {
-  const candidates = [cargoVer, gradleVer, maxTagSemver()].filter(Boolean);
+  const candidates = [cargoVer, flutterVer, legacyGradleVer, maxTagSemver()].filter(Boolean);
   let highest = candidates[0] || [0, 1, 0];
   for (const c of candidates) {
     if (cmpSemver(c, highest) > 0) highest = c;
@@ -72,7 +89,8 @@ if (forcedVersion) {
 
 const version = `${nextSemver[0]}.${nextSemver[1]}.${nextSemver[2]}`;
 const tag = `v${version}`;
-const computedCode = nextSemver[0] * 10000 + nextSemver[1] * 100 + nextSemver[2];
+const computedCode = nextSemver[0] * 1_000_000 + nextSemver[1] * 1_000 + nextSemver[2];
+const currentCode = Math.max(flutterCode, legacyGradleCode);
 const versionCode = Math.max(currentCode + (forcedVersion ? 0 : 1), computedCode);
 
 if (apply) {
@@ -88,9 +106,25 @@ if (apply) {
     fs.writeFileSync(cargoLockPath, newCargoLock, "utf8");
   }
 
-  let newGradle = gradleText.replace(/versionName\s*=\s*"[^"]+"/, `versionName = "${version}"`);
-  newGradle = newGradle.replace(/versionCode\s*=\s*\d+/, `versionCode = ${versionCode}`);
-  fs.writeFileSync(gradlePath, newGradle, "utf8");
+  if (fs.existsSync(flutterPubspecPath)) {
+    const pubText = fs.readFileSync(flutterPubspecPath, "utf8");
+    const newPub = pubText.replace(/^version:\s*[^\r\n]+/m, `version: ${version}+${versionCode}`);
+    fs.writeFileSync(flutterPubspecPath, newPub, "utf8");
+  }
+
+  if (fs.existsSync(flutterGradlePath)) {
+    let fg = fs.readFileSync(flutterGradlePath, "utf8");
+    fg = fg.replace(/versionName\s*=\s*"[^"]+"/, `versionName = "${version}"`);
+    fg = fg.replace(/versionCode\s*=\s*\d+/, `versionCode = ${versionCode}`);
+    fs.writeFileSync(flutterGradlePath, fg, "utf8");
+  }
+
+  if (fs.existsSync(legacyGradlePath)) {
+    let lg = fs.readFileSync(legacyGradlePath, "utf8");
+    lg = lg.replace(/versionName\s*=\s*"[^"]+"/, `versionName = "${version}"`);
+    lg = lg.replace(/versionCode\s*=\s*\d+/, `versionCode = ${versionCode}`);
+    fs.writeFileSync(legacyGradlePath, lg, "utf8");
+  }
 
   if (fs.existsSync(winuiCsprojPath)) {
     const csprojText = fs.readFileSync(winuiCsprojPath, "utf8");

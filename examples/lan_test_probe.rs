@@ -382,17 +382,14 @@ fn collect_phase(
 fn save_color_image_png(frame: &remote_window::client::DecodedFrame, path: &Path) -> anyhow::Result<u64> {
     let w = frame.width as u32;
     let h = frame.height as u32;
-    let mut rgba = frame.bgra.clone();
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
+    let rgba = &frame.rgba;
     let file = File::create(path)?;
     let writer = BufWriter::new(file);
     let mut encoder = Encoder::new(writer, w, h);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut png_writer = encoder.write_header()?;
-    png_writer.write_image_data(&rgba)?;
+    png_writer.write_image_data(rgba)?;
     drop(png_writer);
     Ok(fs::metadata(path)?.len())
 }

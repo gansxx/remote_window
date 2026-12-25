@@ -18,6 +18,30 @@ pub struct SessionLogEntry {
     pub total_rx_bytes: u64,
     pub total_tx_bytes: u64,
     pub avg_rtt_ms: Option<f32>,
+    #[serde(default)]
+    pub codec_mode: String,
+    #[serde(default)]
+    pub flicker_event_count: u64,
+    #[serde(default)]
+    pub black_frame_skipped_count: u64,
+    #[serde(default)]
+    pub dxgi_recreate_count: u64,
+    #[serde(default)]
+    pub gdi_fallback_count: u64,
+    #[serde(default)]
+    pub keyframe_request_count: u64,
+    #[serde(default)]
+    pub keyframe_storm_count: u64,
+    #[serde(default)]
+    pub fec_recovered_shards: u64,
+    #[serde(default)]
+    pub abandoned_frames: u64,
+    #[serde(default)]
+    pub decode_p95_ms: f32,
+    #[serde(default)]
+    pub render_max_gap_ms: u32,
+    #[serde(default)]
+    pub input_reorder_count: u64,
 }
 
 pub fn logs_file_path() -> PathBuf {
@@ -125,6 +149,18 @@ mod tests {
             total_rx_bytes: 15_360_000,
             total_tx_bytes: 128_000,
             avg_rtt_ms: Some(3.0),
+            codec_mode: "H264".into(),
+            flicker_event_count: 1,
+            black_frame_skipped_count: 2,
+            dxgi_recreate_count: 0,
+            gdi_fallback_count: 0,
+            keyframe_request_count: 1,
+            keyframe_storm_count: 0,
+            fec_recovered_shards: 3,
+            abandoned_frames: 1,
+            decode_p95_ms: 4.5,
+            render_max_gap_ms: 52,
+            input_reorder_count: 1,
         };
         append_session_log_to(&tmp, &entry).unwrap();
         let list = load_recent_logs_from(&tmp, 10);

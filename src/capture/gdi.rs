@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
@@ -110,7 +110,7 @@ impl ScreenCapturer for GdiCapturer {
                 old: old_obj,
             };
 
-            BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY | CAPTUREBLT).map_err(|e| {
+            BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY).map_err(|e| {
                 if e.code() == E_ACCESSDENIED {
                     CaptureError::AccessDenied(
                         "桌面已锁定或当前会话无抓屏权限 (E_ACCESSDENIED)".into(),
