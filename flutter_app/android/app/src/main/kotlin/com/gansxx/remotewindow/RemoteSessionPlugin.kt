@@ -1,6 +1,9 @@
 package com.gansxx.remotewindow
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -25,10 +28,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
 import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
@@ -54,8 +62,19 @@ class RemoteSessionPlugin(
     private var sessionJob: Job? = null
     private val stopFlag = AtomicBoolean(true)
     private var socketRef: DatagramSocket? = null
+    private var tcpSocketRef: Socket? = null
     private var sessionId = 0L
-    private var txChannel: Channel<ByteArray>? = null
+    private var txChannel: Channel<UdpPacket>? = null
+    private var rawTxChannel: Channel<ByteArray>? = null
+    private val clipboardManager: ClipboardManager? by lazy {
+        activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    }
+    private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    private val clipTransferSeq = AtomicLong(0L)
+    private val clipReassembler = ClipboardReassembler()
+    @Volatile private var clipboardSyncEnabled = true
+    @Volatile private var lastClipboardHash = ""
+    @Volatile private var isTcpSession = false
 
     private var mediaCodec: MediaCodec? = null
     private var codecW = 0
@@ -102,15 +121,20 @@ class RemoteSessionPlugin(
     @Volatile private var fecRecovered = 0L
     @Volatile private var abandonedFrames = 0L
     @Volatile private var codecMode = "H264"
+    @Volatile private var protocolLabel = "UDP v4"
     @Volatile private var flickerCount = 0L
     @Volatile private var keyframeReqCount = 0L
     @Volatile private var keyframeStormCount = 0L
+    @Volatile private var nackSentCount = 0L
+    @Volatile private var freezeHoldCount = 0L
+    @Volatile private var clipboardSyncCount = 0L
     @Volatile private var decodeP95Ms = 0f
     @Volatile private var renderMaxGapMs = 0
     @Volatile private var startTimeMs = 0L
     @Volatile private var totalDecodedFrames = 0L
     @Volatile private var rttSumMs = 0L
     @Volatile private var rttSamples = 0L
+    private val pendingCodecFlush = AtomicBoolean(false)
 
     private var audioPlayer: AndroidAudioPlayer? = null
 
@@ -134,7 +158,31 @@ class RemoteSessionPlugin(
                 val targetFps = call.argument<Int>("fps") ?: 30
                 val scalePercent = call.argument<Int>("scalePercent") ?: 75
                 val audioEnabled = call.argument<Boolean>("audioEnabled") ?: true
-                startSession(addr, password, trustToken, clientId, StreamConfig(quality, targetFps, scalePercent, audioEnabled))
+                val transportMode = (call.argument<String>("transportMode") ?: "udp").lowercase()
+                val clipboardSync = call.argument<Boolean>("clipboardSync") ?: true
+                startSession(
+                    addr,
+                    password,
+                    trustToken,
+                    clientId,
+                    StreamConfig(quality, targetFps, scalePercent, audioEnabled),
+                    transportMode == "tcp",
+                    clipboardSync,
+                )
+                result.success(true)
+            }
+            "sendClipboardText" -> {
+                val text = call.argument<String>("text") ?: ""
+                sendClipboardText(text, force = true)
+                result.success(true)
+            }
+            "setClipboardSync" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: true
+                clipboardSyncEnabled = enabled
+                result.success(true)
+            }
+            "syncClipboardNow" -> {
+                pushLocalClipboardIfChanged(force = false)
                 result.success(true)
             }
             "disconnect" -> {
@@ -205,6 +253,14 @@ class RemoteSessionPlugin(
                 val timeoutMs = call.argument<Int>("timeoutMs") ?: 1200
                 CoroutineScope(Dispatchers.IO).launch {
                     val rtt = probeHost(addr, timeoutMs)
+                    activity.runOnUiThread { result.success(rtt) }
+                }
+            }
+            "probeTcp" -> {
+                val addr = call.argument<String>("addr") ?: ""
+                val timeoutMs = call.argument<Int>("timeoutMs") ?: 1200
+                CoroutineScope(Dispatchers.IO).launch {
+                    val rtt = probeTcpHost(addr, timeoutMs)
                     activity.runOnUiThread { result.success(rtt) }
                 }
             }
@@ -310,9 +366,14 @@ class RemoteSessionPlugin(
         trustToken: String?,
         clientId: String,
         config: StreamConfig,
+        useTcp: Boolean,
+        clipboardSync: Boolean,
     ) {
         disconnectSession()
         stopFlag.set(false)
+        isTcpSession = useTcp
+        clipboardSyncEnabled = clipboardSync
+        protocolLabel = if (useTcp) "TCP v4" else "UDP v4"
         phase = "Connecting"
         lastError = null
         peerAddr = rawAddr
@@ -323,51 +384,70 @@ class RemoteSessionPlugin(
         flickerCount = 0L
         keyframeReqCount = 0L
         keyframeStormCount = 0L
+        nackSentCount = 0L
+        freezeHoldCount = 0L
+        clipboardSyncCount = 0L
         fecRecovered = 0L
         abandonedFrames = 0L
         renderMaxGapMs = 0
         decodeP95Ms = 0f
         rttSumMs = 0L
         rttSamples = 0L
+        lastClipboardHash = ""
+        pendingCodecFlush.set(false)
         videoQueue.clear()
         pendingReliableInput.clear()
         pendingReliableCtrl.clear()
         audioPlayer = AndroidAudioPlayer(!config.audioEnabled)
+        registerClipboardListener()
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         sessionScope = scope
-        val ch = Channel<ByteArray>(Channel.UNLIMITED)
-        txChannel = ch
+        val pktCh = Channel<UdpPacket>(Channel.UNLIMITED)
+        val wireCh = Channel<ByteArray>(Channel.UNLIMITED)
+        txChannel = pktCh
+        rawTxChannel = wireCh
 
         sessionJob = scope.launch {
             try {
-                runSession(scope, ch, rawAddr, password, trustToken, clientId, config.sanitized())
+                if (useTcp) {
+                    runTcpSession(scope, pktCh, rawAddr, password, trustToken, clientId, config.sanitized())
+                } else {
+                    runSession(scope, wireCh, rawAddr, password, trustToken, clientId, config.sanitized())
+                }
             } catch (t: Throwable) {
                 if (!stopFlag.get()) {
                     lastError = t.message ?: "连接失败"
                     phase = "Disconnected"
                 }
             } finally {
+                unregisterClipboardListener()
                 releaseCodec()
                 audioPlayer?.release()
                 runCatching { socketRef?.close() }
                 socketRef = null
-                ch.close()
+                runCatching { tcpSocketRef?.close() }
+                tcpSocketRef = null
+                pktCh.close()
+                wireCh.close()
             }
         }
     }
 
     private fun disconnectSession() {
+        unregisterClipboardListener()
         if (!stopFlag.getAndSet(true)) {
-            socketRef?.let { sock ->
-                val sid = sessionId
-                runCatching {
-                    val seq = reliableCtrlSeq.incrementAndGet()
-                    val wire = UdpWireCodec.encodePacket(
-                        UdpPacket(sessionId = sid, seq = seq, payload = UdpPayload.Control(ControlCmd.Disconnect))
-                    )
-                    txChannel?.trySend(wire)
-                    sock.send(DatagramPacket(wire, wire.size))
+            val sid = sessionId
+            val discPkt = UdpPacket(sessionId = sid, seq = reliableCtrlSeq.incrementAndGet(), payload = UdpPayload.Control(ControlCmd.Disconnect))
+            if (isTcpSession) {
+                txChannel?.trySend(discPkt)
+            } else {
+                socketRef?.let { sock ->
+                    runCatching {
+                        val wire = UdpWireCodec.encodePacket(discPkt)
+                        rawTxChannel?.trySend(wire)
+                        sock.send(DatagramPacket(wire, wire.size))
+                    }
                 }
             }
         }
@@ -376,8 +456,12 @@ class RemoteSessionPlugin(
         sessionScope = null
         txChannel?.close()
         txChannel = null
+        rawTxChannel?.close()
+        rawTxChannel = null
         runCatching { socketRef?.close() }
         socketRef = null
+        runCatching { tcpSocketRef?.close() }
+        tcpSocketRef = null
         releaseCodec()
         audioPlayer?.release()
         audioPlayer = null
@@ -386,20 +470,88 @@ class RemoteSessionPlugin(
         }
     }
 
+    private fun registerClipboardListener() {
+        activity.runOnUiThread {
+            unregisterClipboardListenerInternal()
+            val mgr = clipboardManager ?: return@runOnUiThread
+            val listener = ClipboardManager.OnPrimaryClipChangedListener {
+                if (!stopFlag.get() && clipboardSyncEnabled) {
+                    pushLocalClipboardIfChanged(force = false)
+                }
+            }
+            clipboardListener = listener
+            runCatching { mgr.addPrimaryClipChangedListener(listener) }
+        }
+    }
+
+    private fun unregisterClipboardListener() {
+        activity.runOnUiThread { unregisterClipboardListenerInternal() }
+    }
+
+    private fun unregisterClipboardListenerInternal() {
+        val listener = clipboardListener ?: return
+        runCatching { clipboardManager?.removePrimaryClipChangedListener(listener) }
+        clipboardListener = null
+    }
+
+    private fun pushLocalClipboardIfChanged(force: Boolean) {
+        if (stopFlag.get() || !clipboardSyncEnabled) return
+        activity.runOnUiThread {
+            val clip = runCatching { clipboardManager?.primaryClip }.getOrNull() ?: return@runOnUiThread
+            if (clip.itemCount <= 0) return@runOnUiThread
+            val text = clip.getItemAt(0)?.coerceToText(activity)?.toString() ?: return@runOnUiThread
+            if (text.isEmpty()) return@runOnUiThread
+            sendClipboardText(text, force = force)
+        }
+    }
+
+    private fun sendClipboardText(text: String, force: Boolean) {
+        if (text.isEmpty() || (!force && !clipboardSyncEnabled)) return
+        val hash = ClipboardCodec.sha256Hex(text)
+        if (!force && hash == lastClipboardHash) return
+        lastClipboardHash = hash
+        val transferId = clipTransferSeq.incrementAndGet()
+        val chunks = ClipboardCodec.splitChunks(text)
+        for ((idx, total, data) in chunks) {
+            sendReliableControl(ControlCmd.ClipboardChunk(transferId, idx, total, data))
+        }
+        clipboardSyncCount++
+    }
+
+    private fun applyRemoteClipboard(text: String) {
+        if (!clipboardSyncEnabled) return
+        val hash = ClipboardCodec.sha256Hex(text)
+        if (hash == lastClipboardHash) return
+        lastClipboardHash = hash
+        clipboardSyncCount++
+        activity.runOnUiThread {
+            runCatching {
+                clipboardManager?.setPrimaryClip(ClipData.newPlainText("remote_window", text))
+            }
+        }
+    }
+
+    private fun sendPacket(pkt: UdpPacket) {
+        if (isTcpSession) {
+            txChannel?.trySend(pkt)
+        } else {
+            val wire = UdpWireCodec.encodePacket(pkt)
+            rawTxChannel?.trySend(wire)
+        }
+    }
+
     private fun enqueueInput(event: InputEvent) {
         val sid = sessionId
-        val ch = txChannel ?: return
         when (event) {
             is InputEvent.MouseMove -> {
                 val seq = absSeq.incrementAndGet()
-                val wire = UdpWireCodec.encodePacket(
+                sendPacket(
                     UdpPacket(
                         sessionId = sid,
                         seq = seq,
                         payload = UdpPayload.MouseAbs(UdpWireCodec.normToU16(event.x), UdpWireCodec.normToU16(event.y)),
                     )
                 )
-                ch.trySend(wire)
             }
             is InputEvent.MouseMoveRel -> {
                 if (event.dx == 0 && event.dy == 0) return
@@ -410,24 +562,32 @@ class RemoteSessionPlugin(
                     while (relHistory.size > 4) relHistory.removeFirst()
                     deltas = relHistory.toList()
                 }
-                val wire = UdpWireCodec.encodePacket(UdpPacket(sessionId = sid, seq = seq, payload = UdpPayload.MouseRel(deltas)))
-                ch.trySend(wire)
+                sendPacket(UdpPacket(sessionId = sid, seq = seq, payload = UdpPayload.MouseRel(deltas)))
             }
             else -> {
                 val seq = reliableInSeq.incrementAndGet()
-                val wire = UdpWireCodec.encodePacket(UdpPacket(sessionId = sid, seq = seq, payload = UdpPayload.InputReliable(event)))
-                pendingReliableInput[seq] = RetryItem(wire, System.currentTimeMillis())
-                ch.trySend(wire)
+                val pkt = UdpPacket(sessionId = sid, seq = seq, payload = UdpPayload.InputReliable(event))
+                if (isTcpSession) {
+                    txChannel?.trySend(pkt)
+                } else {
+                    val wire = UdpWireCodec.encodePacket(pkt)
+                    pendingReliableInput[seq] = RetryItem(wire, System.currentTimeMillis())
+                    rawTxChannel?.trySend(wire)
+                }
             }
         }
     }
 
     private fun sendReliableControl(cmd: ControlCmd) {
-        val ch = txChannel ?: return
         val seq = reliableCtrlSeq.incrementAndGet()
-        val wire = UdpWireCodec.encodePacket(UdpPacket(sessionId = sessionId, seq = seq, payload = UdpPayload.Control(cmd)))
-        pendingReliableCtrl[seq] = RetryItem(wire, System.currentTimeMillis())
-        ch.trySend(wire)
+        val pkt = UdpPacket(sessionId = sessionId, seq = seq, payload = UdpPayload.Control(cmd))
+        if (isTcpSession) {
+            txChannel?.trySend(pkt)
+        } else {
+            val wire = UdpWireCodec.encodePacket(pkt)
+            pendingReliableCtrl[seq] = RetryItem(wire, System.currentTimeMillis())
+            rawTxChannel?.trySend(wire)
+        }
     }
 
     private suspend fun runSession(
@@ -460,7 +620,7 @@ class RemoteSessionPlugin(
         issuedToken = issuedTok
         usedPasswordless = usedTok
         peerAddr = "${peerInet.hostAddress}:$port"
-        linkMode = classifyLink(peerInet)
+        linkMode = classifyLink(peerInet, "UDP")
         phase = "Connected"
 
         // Single strictly ordered TX coroutine eliminates MouseMove -> Down -> Up races!
@@ -477,15 +637,34 @@ class RemoteSessionPlugin(
             runDecodeLoop()
         }
 
+        val reassembler = FecFrameReassembler()
         val ctrlJob = scope.launch(Dispatchers.IO) {
             var pingSeq = 0L
             var fbSeq = 0L
+            var nackSeq = 0L
             var lastPingAt = 0L
             var lastFbAt = 0L
+            var lastNackAt = 0L
             var prevFbRx = totalRxBytes.get()
 
             while (isActive && !stopFlag.get()) {
                 val now = System.currentTimeMillis()
+                if (now - lastNackAt >= 12L) {
+                    lastNackAt = now
+                    val missing = reassembler.pendingNacks(now)
+                    for ((fSeq, missShards) in missing) {
+                        nackSeq++
+                        nackSentCount++
+                        val nackWire = UdpWireCodec.encodePacket(
+                            UdpPacket(
+                                sessionId = sid,
+                                seq = nackSeq,
+                                payload = UdpPayload.VideoNack(fSeq, missShards),
+                            )
+                        )
+                        tx.trySend(nackWire)
+                    }
+                }
                 if (now - lastPingAt >= 1000L) {
                     pingSeq++
                     lastPingAt = now
@@ -527,23 +706,25 @@ class RemoteSessionPlugin(
                         }
                     }
                 }
-                delay(20)
+                delay(12)
             }
         }
 
         val rxBuf = ByteArray(4096)
-        val reassembler = FecFrameReassembler()
         var waitingForKeyframe = true
         var prevRtt: Long? = null
         var lastRxAt = System.currentTimeMillis()
         var audioWinStart = System.currentTimeMillis()
         var audioWinBytes = 0L
         val kfTimes = ArrayDeque<Long>()
+        var lastKfReqAt = 0L
         var lastLossPct = 0f
         var lastBurstLogAt = 0L
 
         fun recordKfRequest(reason: String) {
             val now = System.currentTimeMillis()
+            if (now - lastKfReqAt < 350L) return
+            lastKfReqAt = now
             kfTimes.addLast(now)
             while (kfTimes.isNotEmpty() && now - kfTimes.first() > 2000L) kfTimes.removeFirst()
             keyframeReqCount++
@@ -599,6 +780,7 @@ class RemoteSessionPlugin(
                     }
                     if (res.hadGap) {
                         waitingForKeyframe = true
+                        freezeHoldCount++
                         recordKfRequest("frame_gap")
                     }
                     res.completed?.let { (fSeq, fullBytes) ->
@@ -609,14 +791,18 @@ class RemoteSessionPlugin(
                             codecMode = if (isH264) "H264" else "JPEG"
                             effectiveQuality = vp.effectiveQuality
                             if (waitingForKeyframe && !isKey) {
-                                needKeyframe.set(true)
+                                // Strict freeze-hold: keep displaying last good frame on Surface!
+                                freezeHoldCount++
+                                recordKfRequest("waiting_idr")
                             } else {
                                 if (isKey) {
+                                    if (waitingForKeyframe) pendingCodecFlush.set(true)
                                     waitingForKeyframe = false
                                     videoQueue.clear()
                                 } else if (videoQueue.remainingCapacity() == 0) {
                                     videoQueue.clear()
                                     waitingForKeyframe = true
+                                    freezeHoldCount++
                                     flickerCount++
                                     diagnostics.recordEvent("flicker", "warn", "flicker_suspect", "Decode queue overflow; requesting IDR", mapOf("reason" to "queue_overflow"))
                                     recordKfRequest("queue_overflow")
@@ -664,6 +850,188 @@ class RemoteSessionPlugin(
                 }
                 is UdpPayload.Control -> when (val cmd = p.cmd) {
                     is ControlCmd.PrivacyScreenState -> privacyActive = cmd.enabled
+                    is ControlCmd.ClipboardChunk -> {
+                        val full = clipReassembler.pushChunk(cmd.transferId, cmd.chunkIdx, cmd.totalChunks, cmd.data)
+                        if (full != null) applyRemoteClipboard(full)
+                    }
+                    ControlCmd.Disconnect -> break
+                    else -> {}
+                }
+                else -> {}
+            }
+        }
+
+        decodeJob.cancel()
+        ctrlJob.cancel()
+        txJob.cancel()
+    }
+
+    private suspend fun runTcpSession(
+        scope: CoroutineScope,
+        tx: Channel<UdpPacket>,
+        rawAddr: String,
+        password: String,
+        trustToken: String?,
+        clientId: String,
+        initialConfig: StreamConfig,
+    ) {
+        val (host, port) = parseHostPort(rawAddr)
+        val hs = if (!trustToken.isNullOrBlank() && clientId.isNotBlank()) {
+            try {
+                handshakeTcp(host, port, trustToken, AuthKind.TrustedToken(clientId), clientId, initialConfig, true)
+            } catch (e: Throwable) {
+                if (password.isNotBlank()) {
+                    handshakeTcp(host, port, password, AuthKind.Password, clientId, initialConfig, false)
+                } else {
+                    throw e
+                }
+            }
+        } else {
+            handshakeTcp(host, port, password, AuthKind.Password, clientId, initialConfig, false)
+        }
+
+        val (sock, input, output, sid, issuedTok, usedTok, peerInet) = hs
+        tcpSocketRef = sock
+        sessionId = sid
+        issuedToken = issuedTok
+        usedPasswordless = usedTok
+        peerAddr = "${peerInet.hostAddress}:$port"
+        linkMode = classifyLink(peerInet, "TCP")
+        protocolLabel = "TCP v4"
+        latestLossPermille.set(0)
+        fecGroupSize = 0
+        phase = "Connected"
+
+        val txJob = scope.launch(Dispatchers.IO) {
+            for (pkt in tx) {
+                runCatching {
+                    UdpWireCodec.writeFramedPacket(output, pkt)
+                    totalTxBytes.addAndGet(32L)
+                }.onFailure {
+                    if (!stopFlag.get()) {
+                        lastError = it.message ?: "TCP 发送失败"
+                        stopFlag.set(true)
+                    }
+                }
+            }
+        }
+
+        val decodeJob = scope.launch(Dispatchers.Default) {
+            runDecodeLoop()
+        }
+
+        val ctrlJob = scope.launch(Dispatchers.IO) {
+            var pingSeq = 0L
+            var fbSeq = 0L
+            var lastPingAt = 0L
+            var lastFbAt = 0L
+            var prevFbRx = totalRxBytes.get()
+            while (isActive && !stopFlag.get()) {
+                val now = System.currentTimeMillis()
+                if (now - lastPingAt >= 1000L) {
+                    pingSeq++
+                    lastPingAt = now
+                    tx.trySend(UdpPacket(sessionId = sid, seq = pingSeq, payload = UdpPayload.Ping(now)))
+                }
+                if (now - lastFbAt >= 250L || needKeyframe.get()) {
+                    val dt = ((now - lastFbAt).coerceAtLeast(50L)) / 1000f
+                    lastFbAt = now
+                    fbSeq++
+                    val rxNow = totalRxBytes.get()
+                    val recvKbps = (((rxNow - prevFbRx) / 1024f) / dt).toInt().coerceIn(0, 65535)
+                    prevFbRx = rxNow
+                    tx.trySend(
+                        UdpPacket(
+                            sessionId = sid,
+                            seq = fbSeq,
+                            payload = UdpPayload.Feedback(
+                                rttMs = latestRttMs.get().toInt().coerceIn(0, 65535),
+                                lossPermille = 0,
+                                jitterMs = latestJitterMs.get().toInt().coerceIn(0, 65535),
+                                recvKbps = recvKbps,
+                                decodedFps = latestDecFps.get(),
+                                needKeyframe = needKeyframe.getAndSet(false),
+                            ),
+                        )
+                    )
+                }
+                delay(25)
+            }
+        }
+
+        val reassembler = FecFrameReassembler()
+        var waitingForKeyframe = true
+        var prevRtt: Long? = null
+        var audioWinStart = System.currentTimeMillis()
+        var audioWinBytes = 0L
+
+        sock.soTimeout = 12000
+        while (!stopFlag.get()) {
+            val pkt = try {
+                UdpWireCodec.readFramedPacket(input)
+            } catch (e: Throwable) {
+                if (!stopFlag.get()) error("TCP 连接中断：${e.message}")
+                break
+            }
+            when (val p = pkt.payload) {
+                is UdpPayload.VideoShard -> {
+                    totalRxBytes.addAndGet(p.data.size.toLong())
+                    val res = reassembler.pushShard(pkt.seq, p)
+                    res.completed?.let { (fSeq, fullBytes) ->
+                        val vp = runCatching { UdpWireCodec.decodeVideoFramePayload(fullBytes) }.getOrNull()
+                        if (vp != null) {
+                            val isKey = vp.frameKind == FRAME_KIND_KEYFRAME || vp.frameKind == FRAME_KIND_H264_IDR
+                            val isH264 = vp.frameKind == FRAME_KIND_H264_IDR || vp.frameKind == FRAME_KIND_H264_INTER
+                            codecMode = if (isH264) "H264" else "JPEG"
+                            effectiveQuality = vp.effectiveQuality
+                            if (waitingForKeyframe && !isKey) {
+                                needKeyframe.set(true)
+                            } else {
+                                if (isKey) {
+                                    if (waitingForKeyframe) pendingCodecFlush.set(true)
+                                    waitingForKeyframe = false
+                                    videoQueue.clear()
+                                } else if (videoQueue.remainingCapacity() == 0) {
+                                    videoQueue.clear()
+                                    waitingForKeyframe = true
+                                    freezeHoldCount++
+                                    needKeyframe.set(true)
+                                    return@let
+                                }
+                                videoQueue.offer(fSeq to vp)
+                            }
+                        }
+                    }
+                }
+                is UdpPayload.AudioPacket -> {
+                    totalRxBytes.addAndGet(p.payload.size.toLong())
+                    val pcm = if (p.codec == AUDIO_CODEC_ADPCM) ImaAdpcmDecoder.decodeStereo(p.payload, p.sampleFrames) else p.payload
+                    if (pcm.isNotEmpty()) {
+                        audioActive = true
+                        audioPlayer?.writePcm(p.sampleRate, 2, pcm)
+                        audioWinBytes += pcm.size
+                        val now = System.currentTimeMillis()
+                        if (now - audioWinStart >= 1000L) {
+                            audioKbps = (audioWinBytes / 1024f) / ((now - audioWinStart) / 1000f)
+                            audioWinBytes = 0L
+                            audioWinStart = now
+                        }
+                    }
+                }
+                is UdpPayload.Pong -> {
+                    val rtt = (System.currentTimeMillis() - p.timestampMs).coerceAtLeast(0L)
+                    prevRtt?.let { latestJitterMs.set(abs(rtt - it)) }
+                    prevRtt = rtt
+                    latestRttMs.set(rtt)
+                    rttSumMs += rtt
+                    rttSamples++
+                }
+                is UdpPayload.Control -> when (val cmd = p.cmd) {
+                    is ControlCmd.PrivacyScreenState -> privacyActive = cmd.enabled
+                    is ControlCmd.ClipboardChunk -> {
+                        val full = clipReassembler.pushChunk(cmd.transferId, cmd.chunkIdx, cmd.totalChunks, cmd.data)
+                        if (full != null) applyRemoteClipboard(full)
+                    }
                     ControlCmd.Disconnect -> break
                     else -> {}
                 }
@@ -694,8 +1062,13 @@ class RemoteSessionPlugin(
             when (vp.frameKind) {
                 FRAME_KIND_H264_IDR, FRAME_KIND_H264_INTER -> {
                     val surface = renderSurface ?: continue
-                    if (vp.frameKind == FRAME_KIND_H264_IDR && (mediaCodec == null || codecW != vp.encodedWidth || codecH != vp.encodedHeight)) {
-                        initMediaCodec(vp.encodedWidth, vp.encodedHeight, surface)
+                    if (vp.frameKind == FRAME_KIND_H264_IDR) {
+                        if (mediaCodec == null || codecW != vp.encodedWidth || codecH != vp.encodedHeight) {
+                            initMediaCodec(vp.encodedWidth, vp.encodedHeight, surface, vp.data)
+                            pendingCodecFlush.set(false)
+                        } else if (pendingCodecFlush.getAndSet(false)) {
+                            runCatching { mediaCodec?.flush() }
+                        }
                     }
                     val codec = mediaCodec ?: continue
                     try {
@@ -706,15 +1079,25 @@ class RemoteSessionPlugin(
                             inBuf?.put(vp.data)
                             codec.queueInputBuffer(inIdx, 0, vp.data.size, seq * 33_333L, 0)
                         }
-                        var outIdx = codec.dequeueOutputBuffer(bufferInfo, 0)
-                        while (outIdx >= 0) {
-                            // Zero-copy direct GPU render onto SurfaceProducer's Surface!
-                            codec.releaseOutputBuffer(outIdx, true)
-                            rendered = true
-                            outIdx = codec.dequeueOutputBuffer(bufferInfo, 0)
+                        var timeoutUs = 4_000L
+                        while (true) {
+                            val outIdx = codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
+                            timeoutUs = 0L
+                            if (outIdx >= 0) {
+                                // Zero-copy direct GPU render onto SurfaceProducer's Surface!
+                                codec.releaseOutputBuffer(outIdx, true)
+                                rendered = true
+                            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ||
+                                outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED
+                            ) {
+                                continue
+                            } else {
+                                break
+                            }
                         }
                     } catch (e: Throwable) {
                         flickerCount++
+                        freezeHoldCount++
                         diagnostics.recordEvent("flicker", "warn", "flicker_suspect", "MediaCodec error: ${e.message}", mapOf("reason" to "h264_decode_error"))
                         releaseCodec()
                         needKeyframe.set(true)
@@ -817,13 +1200,51 @@ class RemoteSessionPlugin(
         }
     }
 
-    private fun initMediaCodec(w: Int, h: Int, surface: Surface) {
+    private fun extractSpsPps(annexB: ByteArray): Pair<ByteArray, ByteArray>? {
+        val starts = mutableListOf<Int>()
+        var i = 0
+        while (i + 3 < annexB.size) {
+            if (annexB[i] == 0.toByte() && annexB[i + 1] == 0.toByte()) {
+                if (annexB[i + 2] == 1.toByte()) {
+                    starts.add(i)
+                    i += 3
+                    continue
+                } else if (i + 3 < annexB.size && annexB[i + 2] == 0.toByte() && annexB[i + 3] == 1.toByte()) {
+                    starts.add(i)
+                    i += 4
+                    continue
+                }
+            }
+            i++
+        }
+        var sps: ByteArray? = null
+        var pps: ByteArray? = null
+        for (idx in starts.indices) {
+            val s = starts[idx]
+            val headerLen = if (s + 2 < annexB.size && annexB[s + 2] == 1.toByte()) 3 else 4
+            val nalStart = s + headerLen
+            if (nalStart >= annexB.size) continue
+            val end = if (idx + 1 < starts.size) starts[idx + 1] else annexB.size
+            val nalType = annexB[nalStart].toInt() and 0x1F
+            if (nalType == 7) sps = annexB.copyOfRange(s, end)
+            if (nalType == 8) pps = annexB.copyOfRange(s, end)
+        }
+        return if (sps != null && pps != null) sps to pps else null
+    }
+
+    private fun initMediaCodec(w: Int, h: Int, surface: Surface, initialData: ByteArray? = null) {
         releaseCodec()
         runCatching {
             surfaceProducer?.setSize(w, h)
             legacyTextureEntry?.surfaceTexture()?.setDefaultBufferSize(w, h)
             val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+            if (initialData != null) {
+                extractSpsPps(initialData)?.let { (sps, pps) ->
+                    fmt.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(sps))
+                    fmt.setByteBuffer("csd-1", java.nio.ByteBuffer.wrap(pps))
+                }
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
@@ -949,6 +1370,96 @@ class RemoteSessionPlugin(
         error("等待鉴权结果超时")
     }
 
+    private data class TcpHandshakeOk(
+        val socket: Socket,
+        val input: DataInputStream,
+        val output: BufferedOutputStream,
+        val sessionId: Long,
+        val issuedTrustToken: String?,
+        val usedToken: Boolean,
+        val peerInet: InetAddress,
+    )
+
+    private fun handshakeTcp(
+        host: String,
+        port: Int,
+        secret: String,
+        authKind: AuthKind,
+        clientId: String,
+        initialConfig: StreamConfig,
+        usedToken: Boolean,
+    ): TcpHandshakeOk {
+        val peerInet = InetAddress.getByName(host)
+        val sock = Socket()
+        sock.tcpNoDelay = true
+        sock.receiveBufferSize = 2 * 1024 * 1024
+        sock.sendBufferSize = 2 * 1024 * 1024
+        sock.connect(InetSocketAddress(peerInet, port), 5000)
+        sock.soTimeout = 6000
+        val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 65536))
+        val output = BufferedOutputStream(sock.getOutputStream(), 65536)
+
+        val clientNonce = ByteArray(8) { (it * 31 + 7).toByte() }
+        UdpWireCodec.writeFramedPacket(
+            output,
+            UdpPacket(sessionId = 0L, seq = 1L, payload = UdpPayload.AuthHello(PROTOCOL_VERSION, false, clientNonce)),
+        )
+        val chalPkt = UdpWireCodec.readFramedPacket(input)
+        val chal = chalPkt.payload
+        if (chal !is UdpPayload.AuthChallenge) {
+            sock.close()
+            error("TCP 握手异常：未收到 AuthChallenge")
+        }
+        if (chal.protoVer != PROTOCOL_VERSION) {
+            sock.close()
+            error("协议版本不兼容 (对端 v${chal.protoVer}, Android v$PROTOCOL_VERSION)")
+        }
+        hostName = chal.hostName
+        captureW = chal.screenW
+        captureH = chal.screenH
+        val sid = chalPkt.sessionId
+
+        val hmac = HmacAuth.computeResponse(secret, chal.nonce)
+        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        UdpWireCodec.writeFramedPacket(
+            output,
+            UdpPacket(
+                flags = UDP_FLAG_SUPPORT_H264,
+                sessionId = sid,
+                seq = 2L,
+                payload = UdpPayload.AuthResponse(PROTOCOL_VERSION, authKind, initialConfig, hmac, clientId, deviceName),
+            ),
+        )
+        val resPkt = UdpWireCodec.readFramedPacket(input)
+        val res = resPkt.payload
+        if (res !is UdpPayload.AuthResult || !res.ok) {
+            sock.close()
+            error((res as? UdpPayload.AuthResult)?.reason ?: "TCP 鉴权失败")
+        }
+        return TcpHandshakeOk(sock, input, output, sid, res.issuedTrustToken, usedToken, peerInet)
+    }
+
+    private fun probeTcpHost(rawAddr: String, timeoutMs: Int): Long {
+        return runCatching {
+            val (host, port) = parseHostPort(rawAddr)
+            val peer = InetAddress.getByName(host)
+            Socket().use { sock ->
+                sock.tcpNoDelay = true
+                sock.connect(InetSocketAddress(peer, port), timeoutMs.coerceIn(200, 5000))
+                sock.soTimeout = timeoutMs.coerceIn(200, 5000)
+                val out = BufferedOutputStream(sock.getOutputStream())
+                val inp = DataInputStream(BufferedInputStream(sock.getInputStream()))
+                val t0 = System.currentTimeMillis()
+                UdpWireCodec.writeFramedPacket(
+                    out,
+                    UdpPacket(sessionId = 0L, seq = 1L, payload = UdpPayload.AuthHello(PROTOCOL_VERSION, true, ByteArray(8))),
+                )
+                UdpWireCodec.readFramedPacket(inp)
+                (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+            }
+        }.getOrDefault(-1L)
+    }
+
     private fun probeHost(rawAddr: String, timeoutMs: Int): Long {
         return runCatching {
             val (host, port) = parseHostPort(rawAddr)
@@ -994,7 +1505,7 @@ class RemoteSessionPlugin(
         o.put("link_mode", linkMode)
         o.put("local_addr", "")
         o.put("peer_addr", peerAddr)
-        o.put("protocol_label", "UDP v4")
+        o.put("protocol_label", protocolLabel)
         o.put("fps", fps.toDouble())
         val dur = ((System.currentTimeMillis() - startTimeMs).coerceAtLeast(100L) / 1000f)
         o.put("avg_fps", (totalDecodedFrames / dur).toDouble())
@@ -1022,6 +1533,9 @@ class RemoteSessionPlugin(
         o.put("abandoned_frames", abandonedFrames)
         o.put("decode_p95_ms", decodeP95Ms.toDouble())
         o.put("render_max_gap_ms", renderMaxGapMs)
+        o.put("nack_sent_count", nackSentCount)
+        o.put("freeze_hold_count", freezeHoldCount)
+        o.put("clipboard_sync_count", clipboardSyncCount)
         return o.toString()
     }
 
@@ -1066,18 +1580,18 @@ class RemoteSessionPlugin(
         }
     }
 
-    private fun classifyLink(addr: InetAddress): String {
-        if (addr.isLoopbackAddress) return "本机回环 (Loopback UDP)"
+    private fun classifyLink(addr: InetAddress, proto: String): String {
+        if (addr.isLoopbackAddress) return "本机回环 (Loopback $proto)"
         val bytes = addr.address
         if (bytes.size == 4) {
             val a = bytes[0].toInt() and 0xFF
             val b = bytes[1].toInt() and 0xFF
-            if (a == 100 && b in 64..127) return "Tailscale / 虚拟专网 (UDP)"
+            if (a == 100 && b in 64..127) return "Tailscale / 虚拟专网 ($proto)"
             if (a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31)) {
-                return "局域网直连 (LAN Direct UDP)"
+                return "局域网直连 (LAN Direct $proto)"
             }
         }
-        return "公网直连 (Direct UDP)"
+        return "公网直连 (Direct $proto)"
     }
 
     fun dispose() {

@@ -251,7 +251,7 @@ impl eframe::App for RemoteDesktopApp {
                 } = action
                 {
                     let addr_label = match &endpoint {
-                        Endpoint::DirectUdp { addr } => addr.clone(),
+                        Endpoint::DirectUdp { addr } | Endpoint::DirectTcp { addr } => addr.clone(),
                         Endpoint::Relay {
                             server_addr,
                             room_id,

@@ -34,6 +34,7 @@ abstract class RemoteBridge {
     String trustToken,
   );
   Future<int> probeUdp(String addr, {int timeoutMs = 1200});
+  Future<int> probeTcp(String addr, {int timeoutMs = 1200});
 
   Future<bool> startHost(int port, String password);
   Future<void> stopHost();
@@ -47,6 +48,9 @@ abstract class RemoteBridge {
   Future<void> setPrivacyScreen(bool enabled);
   Future<void> lockWorkstation();
   Future<void> requestKeyframe();
+  Future<void> sendClipboardText(String text);
+  Future<void> setClipboardSync(bool enabled);
+  Future<void> syncClipboardNow();
 
   void sendMouseAbs(double x, double y);
   void sendMouseRel(int dx, int dy);
@@ -106,26 +110,32 @@ typedef _CVoid = ffi.Void Function();
 typedef _DVoid = void Function();
 typedef _CInt = ffi.Int32 Function();
 typedef _DInt = int Function();
-typedef _CConnect = ffi.Int32 Function(
+typedef _CConnectEx = ffi.Int32 Function(
   ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
+  ffi.Uint8,
+  ffi.Uint8,
   ffi.Uint8,
   ffi.Uint8,
   ffi.Uint8,
   ffi.Uint8,
 );
-typedef _DConnect = int Function(
+typedef _DConnectEx = int Function(
   ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
+  int,
+  int,
   int,
   int,
   int,
   int,
 );
+typedef _CSendStr = ffi.Void Function(ffi.Pointer<Utf8>);
+typedef _DSendStr = void Function(ffi.Pointer<Utf8>);
 typedef _CSaveLog = ffi.Int32 Function(ffi.Pointer<Utf8>, ffi.Uint8);
 typedef _DSaveLog = int Function(ffi.Pointer<Utf8>, int);
 typedef _CUpdateCfg = ffi.Void Function(ffi.Uint8, ffi.Uint8, ffi.Uint8, ffi.Uint8);
@@ -158,7 +168,7 @@ class WindowsRemoteBridge extends RemoteBridge {
   late _DHostStart _hostStart;
   late _DVoid _hostStop;
   late _DGetStr _hostStatus;
-  late _DConnect _connect;
+  late _DConnectEx _connectEx;
   late _DVoid _disconnect;
   late _DSaveLog _saveLog;
   late _DGetStr _clientStatus;
@@ -166,6 +176,8 @@ class WindowsRemoteBridge extends RemoteBridge {
   late _DU8 _setPrivacy;
   late _DVoid _lockWs;
   late _DVoid _reqKf;
+  late _DSendStr _sendClipboard;
+  late _DU8 _setClipboardSync;
   late _DMouseAbs _mouseAbs;
   late _DMouseRel _mouseRel;
   late _DMouseBtn _mouseBtn;
@@ -223,7 +235,7 @@ class WindowsRemoteBridge extends RemoteBridge {
     _hostStart = lib.lookupFunction<_CHostStart, _DHostStart>('rw_host_start');
     _hostStop = lib.lookupFunction<_CVoid, _DVoid>('rw_host_stop');
     _hostStatus = lib.lookupFunction<_CGetStr, _DGetStr>('rw_host_status_json');
-    _connect = lib.lookupFunction<_CConnect, _DConnect>('rw_client_connect');
+    _connectEx = lib.lookupFunction<_CConnectEx, _DConnectEx>('rw_client_connect_ex');
     _disconnect = lib.lookupFunction<_CVoid, _DVoid>('rw_client_disconnect');
     _saveLog = lib.lookupFunction<_CSaveLog, _DSaveLog>('rw_client_save_session_log');
     _clientStatus = lib.lookupFunction<_CGetStr, _DGetStr>('rw_client_status_json');
@@ -231,6 +243,8 @@ class WindowsRemoteBridge extends RemoteBridge {
     _setPrivacy = lib.lookupFunction<_CU8, _DU8>('rw_client_set_privacy_screen');
     _lockWs = lib.lookupFunction<_CVoid, _DVoid>('rw_client_lock_workstation');
     _reqKf = lib.lookupFunction<_CVoid, _DVoid>('rw_client_request_keyframe');
+    _sendClipboard = lib.lookupFunction<_CSendStr, _DSendStr>('rw_client_send_clipboard');
+    _setClipboardSync = lib.lookupFunction<_CU8, _DU8>('rw_client_set_clipboard_sync');
     _mouseAbs = lib.lookupFunction<_CMouseAbs, _DMouseAbs>('rw_client_send_mouse_abs');
     _mouseRel = lib.lookupFunction<_CMouseRel, _DMouseRel>('rw_client_send_mouse_rel');
     _mouseBtn = lib.lookupFunction<_CMouseBtn, _DMouseBtn>('rw_client_send_mouse_btn');
@@ -319,6 +333,22 @@ class WindowsRemoteBridge extends RemoteBridge {
   }
 
   @override
+  Future<int> probeTcp(String addr, {int timeoutMs = 1200}) async {
+    final t = addr.trim();
+    final idx = t.lastIndexOf(':');
+    final host = idx > 0 ? t.substring(0, idx) : t;
+    final port = idx > 0 ? (int.tryParse(t.substring(idx + 1)) ?? 33990) : 33990;
+    final sw = Stopwatch()..start();
+    try {
+      final sock = await Socket.connect(host, port, timeout: Duration(milliseconds: timeoutMs));
+      await sock.close();
+      return sw.elapsedMilliseconds;
+    } catch (_) {
+      return -1;
+    }
+  }
+
+  @override
   Future<bool> startHost(int port, String password) async {
     final p = password.toNativeUtf8();
     try {
@@ -348,8 +378,9 @@ class WindowsRemoteBridge extends RemoteBridge {
             .firstWhere((e) => e.isNotEmpty, orElse: () => '');
     final pTok = tok.toNativeUtf8();
     final pCid = settings.clientId.toNativeUtf8();
+    final transportByte = args.transportMode.toLowerCase() == 'tcp' ? 1 : 0;
     try {
-      return _connect(
+      return _connectEx(
             pAddr,
             pPw,
             pTok,
@@ -358,6 +389,8 @@ class WindowsRemoteBridge extends RemoteBridge {
             args.config.targetFps,
             args.config.scalePercent,
             args.config.audioEnabled ? 1 : 0,
+            transportByte,
+            args.clipboardSyncEnabled ? 1 : 0,
           ) ==
           0;
     } finally {
@@ -400,6 +433,29 @@ class WindowsRemoteBridge extends RemoteBridge {
 
   @override
   Future<void> requestKeyframe() async => _reqKf();
+
+  @override
+  Future<void> sendClipboardText(String text) async {
+    final p = text.toNativeUtf8();
+    try {
+      _sendClipboard(p);
+    } finally {
+      calloc.free(p);
+    }
+  }
+
+  @override
+  Future<void> setClipboardSync(bool enabled) async =>
+      _setClipboardSync(enabled ? 1 : 0);
+
+  @override
+  Future<void> syncClipboardNow() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text != null && text.isNotEmpty) {
+      await sendClipboardText(text);
+    }
+  }
 
   @override
   void sendMouseAbs(double x, double y) => _mouseAbs(x, y);
@@ -560,6 +616,10 @@ class AndroidRemoteBridge extends RemoteBridge {
       await _channel.invokeMethod<int>('probeUdp', {'addr': addr, 'timeoutMs': timeoutMs}) ?? -1;
 
   @override
+  Future<int> probeTcp(String addr, {int timeoutMs = 1200}) async =>
+      await _channel.invokeMethod<int>('probeTcp', {'addr': addr, 'timeoutMs': timeoutMs}) ?? -1;
+
+  @override
   Future<bool> startHost(int port, String password) async => false;
 
   @override
@@ -584,6 +644,8 @@ class AndroidRemoteBridge extends RemoteBridge {
           'fps': args.config.targetFps,
           'scalePercent': args.config.scalePercent,
           'audioEnabled': args.config.audioEnabled,
+          'transportMode': args.transportMode,
+          'clipboardSync': args.clipboardSyncEnabled,
         }) ??
         false;
   }
@@ -627,6 +689,21 @@ class AndroidRemoteBridge extends RemoteBridge {
   @override
   Future<void> requestKeyframe() async {
     await _channel.invokeMethod('requestKeyframe');
+  }
+
+  @override
+  Future<void> sendClipboardText(String text) async {
+    await _channel.invokeMethod('sendClipboardText', {'text': text});
+  }
+
+  @override
+  Future<void> setClipboardSync(bool enabled) async {
+    await _channel.invokeMethod('setClipboardSync', {'enabled': enabled});
+  }
+
+  @override
+  Future<void> syncClipboardNow() async {
+    await _channel.invokeMethod('syncClipboardNow');
   }
 
   @override

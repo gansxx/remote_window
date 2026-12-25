@@ -64,6 +64,7 @@ fn into_c_string(s: String) -> *mut c_char {
 struct HostStatusDto {
     running: bool,
     listening_addr: String,
+    transport_proto: String,
     active_client: Option<String>,
     link_mode: Option<String>,
     capture_engine: Option<String>,
@@ -121,6 +122,9 @@ struct ClientStatusDto {
     abandoned_frames: u64,
     decode_p95_ms: f32,
     render_max_gap_ms: u32,
+    nack_sent_count: u64,
+    freeze_hold_count: u64,
+    clipboard_sync_count: u64,
 }
 
 #[no_mangle]
@@ -335,6 +339,7 @@ pub extern "C" fn rw_host_status_json() -> *mut c_char {
                 HostStatusDto {
                     running: st.running,
                     listening_addr: st.listening_addr,
+                    transport_proto: st.transport_proto,
                     active_client: st.active_client,
                     link_mode: st.link_info.map(|l| l.mode_label),
                     capture_engine: st.capture_engine.map(|e| e.to_string()),
@@ -356,6 +361,7 @@ pub extern "C" fn rw_host_status_json() -> *mut c_char {
                 HostStatusDto {
                     running: false,
                     listening_addr: String::new(),
+                    transport_proto: String::new(),
                     active_client: None,
                     link_mode: None,
                     capture_engine: None,
@@ -394,6 +400,33 @@ pub extern "C" fn rw_client_connect(
     scale_percent: u8,
     audio_enabled: u8,
 ) -> i32 {
+    rw_client_connect_ex(
+        addr_ptr,
+        password_ptr,
+        trust_token_ptr,
+        client_id_ptr,
+        quality,
+        fps,
+        scale_percent,
+        audio_enabled,
+        0, // UDP default
+        1, // clipboard sync enabled
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn rw_client_connect_ex(
+    addr_ptr: *const c_char,
+    password_ptr: *const c_char,
+    trust_token_ptr: *const c_char,
+    client_id_ptr: *const c_char,
+    quality: u8,
+    fps: u8,
+    scale_percent: u8,
+    audio_enabled: u8,
+    transport_mode: u8,
+    clipboard_sync: u8,
+) -> i32 {
     catch_unwind(|| {
         let Some(c) = core() else {
             return -1;
@@ -420,14 +453,19 @@ pub extern "C" fn rw_client_connect(
             audio_enabled: audio_enabled != 0,
         }
         .sanitized();
-        let client_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "WinUI-Client".into());
+        let client_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Flutter-Client".into());
+        let endpoint = if transport_mode == 1 {
+            Endpoint::DirectTcp { addr }
+        } else {
+            Endpoint::DirectUdp { addr }
+        };
 
         let mut guard = c.client.lock().unwrap();
         if let Some(old) = guard.take() {
             old.disconnect();
         }
-        *guard = Some(ClientHandle::connect_ex(
-            Endpoint::DirectUdp { addr },
+        let handle = ClientHandle::connect_ex(
+            endpoint,
             pw,
             tok,
             cid,
@@ -436,10 +474,35 @@ pub extern "C" fn rw_client_connect(
             true,
             None,
             c.rt.handle(),
-        ));
+        );
+        handle.set_clipboard_sync_enabled(clipboard_sync != 0);
+        *guard = Some(handle);
         0
     })
     .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn rw_client_send_clipboard(text_ptr: *const c_char) {
+    let _ = catch_unwind(|| {
+        let text = cstr_to_string(text_ptr);
+        if let Some(c) = CORE.get() {
+            if let Some(cli) = &*c.client.lock().unwrap() {
+                cli.send_clipboard_text(text);
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn rw_client_set_clipboard_sync(enabled: u8) {
+    let _ = catch_unwind(|| {
+        if let Some(c) = CORE.get() {
+            if let Some(cli) = &*c.client.lock().unwrap() {
+                cli.set_clipboard_sync_enabled(enabled != 0);
+            }
+        }
+    });
 }
 
 #[no_mangle]
@@ -532,6 +595,9 @@ pub extern "C" fn rw_client_status_json() -> *mut c_char {
                 abandoned_frames: st.abandoned_frames,
                 decode_p95_ms: st.decode_p95_ms,
                 render_max_gap_ms: st.render_max_gap_ms,
+                nack_sent_count: st.nack_sent_count,
+                freeze_hold_count: st.freeze_hold_count,
+                clipboard_sync_count: st.clipboard_sync_count,
             }
         } else {
             ClientStatusDto {
@@ -572,6 +638,9 @@ pub extern "C" fn rw_client_status_json() -> *mut c_char {
                 abandoned_frames: 0,
                 decode_p95_ms: 0.0,
                 render_max_gap_ms: 0,
+                nack_sent_count: 0,
+                freeze_hold_count: 0,
+                clipboard_sync_count: 0,
             }
         };
         let json = serde_json::to_string(&dto).unwrap_or_else(|_| "{}".into());

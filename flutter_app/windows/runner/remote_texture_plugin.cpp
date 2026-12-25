@@ -344,6 +344,17 @@ class RemoteTexturePlugin {
     core_.EnsureLoaded();
     if (!texture_registrar_) return -1;
 
+    // Seed a 1x1 dark placeholder frame so PixelBufferTexture NEVER returns nullptr
+    // (prevents initial black/magenta flash during startup or resolution transitions).
+    {
+      auto placeholder = std::make_shared<FrameBuffer>();
+      placeholder->width = 1;
+      placeholder->height = 1;
+      placeholder->rgba = {0x0B, 0x11, 0x20, 0xFF};
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      front_frame_ = placeholder;
+    }
+
     texture_ = std::make_unique<flutter::TextureVariant>(
         flutter::PixelBufferTexture(
             [this](size_t /*w*/, size_t /*h*/) -> const FlutterDesktopPixelBuffer* {
@@ -356,24 +367,10 @@ class RemoteTexturePlugin {
                   snap->rgba.empty()) {
                 return nullptr;
               }
-              // Keep shared_ptr alive until Flutter raster thread calls release_callback
-              auto* holder = new std::shared_ptr<FrameBuffer>(snap);
-              auto* desc = new FlutterDesktopPixelBuffer();
-              desc->buffer = (*holder)->rgba.data();
-              desc->width = (*holder)->width;
-              desc->height = (*holder)->height;
-              desc->release_context = holder;
-              desc->release_callback = [](void* ctx) {
-                delete static_cast<std::shared_ptr<FrameBuffer>*>(ctx);
-              };
-              // Note: PixelBufferTexture expects a stable pointer until release_callback.
-              // Store last_desc_ cleanup inside holder? Even simpler: allocate holder+desc in one struct.
               struct HeldBuffer {
                 std::shared_ptr<FrameBuffer> frame;
                 FlutterDesktopPixelBuffer desc;
               };
-              delete holder;
-              delete desc;
               auto* held = new HeldBuffer();
               held->frame = snap;
               held->desc.buffer = held->frame->rgba.data();

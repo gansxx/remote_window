@@ -24,6 +24,7 @@ class _DevicesPageState extends State<DevicesPage> {
 
   AppSettings _settings = AppSettings();
   final Map<String, int> _probeRtts = {};
+  String _transportMode = 'udp';
 
   @override
   void initState() {
@@ -42,13 +43,18 @@ class _DevicesPageState extends State<DevicesPage> {
   Future<void> _load() async {
     final s = await _bridge.loadSettings();
     if (!mounted) return;
-    setState(() => _settings = s);
+    setState(() {
+      _settings = s;
+      _transportMode = s.preferredTransport == 'tcp' ? 'tcp' : 'udp';
+    });
     _probeAll();
   }
 
   Future<void> _probeAll() async {
     for (final dev in _settings.devices) {
-      final rtt = await _bridge.probeUdp(dev.addr, timeoutMs: 900);
+      final rtt = _transportMode == 'tcp'
+          ? await _bridge.probeTcp(dev.addr, timeoutMs: 900)
+          : await _bridge.probeUdp(dev.addr, timeoutMs: 900);
       if (!mounted) return;
       setState(() => _probeRtts[dev.id] = rtt);
     }
@@ -98,6 +104,19 @@ class _DevicesPageState extends State<DevicesPage> {
                   children: [
                     const Text('添加设备', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
                     const Spacer(),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: 'udp', label: Text('UDP', style: TextStyle(fontSize: 11))),
+                        ButtonSegment(value: 'tcp', label: Text('TCP', style: TextStyle(fontSize: 11))),
+                      ],
+                      selected: {_transportMode},
+                      onSelectionChanged: (sel) {
+                        setState(() => _transportMode = sel.first);
+                        _probeAll();
+                      },
+                      style: const ButtonStyle(visualDensity: VisualDensity.compact),
+                    ),
+                    const SizedBox(width: 8),
                     TextButton.icon(
                       onPressed: _probeAll,
                       icon: const Icon(Icons.radar, size: 16),
@@ -195,9 +214,11 @@ class _DevicesPageState extends State<DevicesPage> {
                           scalePercent: 75,
                           audioEnabled: _settings.audioEnabled,
                         ),
+                        transportMode: _transportMode,
+                        clipboardSyncEnabled: _settings.clipboardSyncEnabled,
                       ),
                     ),
-                    child: const Text('连接'),
+                    child: Text(_transportMode == 'tcp' ? 'TCP 连接' : 'UDP 连接'),
                   ),
                   IconButton(
                     icon: const Icon(Icons.delete_outline, color: kAccentRed),

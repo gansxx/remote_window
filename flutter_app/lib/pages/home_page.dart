@@ -35,6 +35,8 @@ class _HomePageState extends State<HomePage> {
 
   bool _showPw = false;
   bool _audioEnabled = true;
+  bool _clipboardSyncEnabled = true;
+  String _transportMode = 'udp';
   int _scalePercent = 75;
   int _targetFps = 30;
   double _quality = 70;
@@ -68,6 +70,8 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     setState(() {
       _audioEnabled = s.audioEnabled;
+      _clipboardSyncEnabled = s.clipboardSyncEnabled;
+      _transportMode = s.preferredTransport == 'tcp' ? 'tcp' : 'udp';
       _hostPortCtrl.text = s.hostPort.toString();
       _hostPwCtrl.text = s.hostPassword;
       _localIps = ips;
@@ -124,6 +128,8 @@ class _HomePageState extends State<HomePage> {
           scalePercent: _scalePercent,
           audioEnabled: _audioEnabled,
         ),
+        transportMode: _transportMode,
+        clipboardSyncEnabled: _clipboardSyncEnabled,
       ),
     );
   }
@@ -170,7 +176,9 @@ class _HomePageState extends State<HomePage> {
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Text(
-                    running ? 'UDP 共享中' : '未启动',
+                    running
+                        ? '${_hostStatus.transportProto.isEmpty ? "UDP+TCP" : _hostStatus.transportProto} 共享中'
+                        : '未启动',
                     style: TextStyle(
                       color: running ? kAccentGreen : Colors.grey,
                       fontSize: 12,
@@ -207,7 +215,7 @@ class _HomePageState extends State<HomePage> {
                   child: TextField(
                     controller: _hostPortCtrl,
                     decoration: const InputDecoration(
-                      labelText: 'UDP 端口',
+                      labelText: '监听端口',
                       border: OutlineInputBorder(),
                       isDense: true,
                     ),
@@ -351,6 +359,33 @@ class _HomePageState extends State<HomePage> {
                   ),
               ],
             ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text('传输协议:', style: TextStyle(fontSize: 13, color: Colors.white70)),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'udp', label: Text('UDP (FEC+NACK)', style: TextStyle(fontSize: 12))),
+                    ButtonSegment(value: 'tcp', label: Text('TCP (防闪屏稳定)', style: TextStyle(fontSize: 12))),
+                  ],
+                  selected: {_transportMode},
+                  onSelectionChanged: (sel) => setState(() => _transportMode = sel.first),
+                  style: const ButtonStyle(visualDensity: VisualDensity.compact),
+                ),
+                FilterChip(
+                  avatar: Icon(
+                    Icons.content_paste_go,
+                    size: 16,
+                    color: _clipboardSyncEnabled ? kAccentGreen : Colors.white54,
+                  ),
+                  label: const Text('双端剪贴板同步', style: TextStyle(fontSize: 12)),
+                  selected: _clipboardSyncEnabled,
+                  onSelected: (v) => setState(() => _clipboardSyncEnabled = v),
+                ),
+              ],
+            ),
             const SizedBox(height: 16),
             SizedBox(
               width: double.infinity,
@@ -359,7 +394,9 @@ class _HomePageState extends State<HomePage> {
                 style: FilledButton.styleFrom(backgroundColor: kAccentBlue),
                 onPressed: _triggerConnect,
                 icon: const Icon(Icons.login),
-                label: const Text('连接远程桌面 (H.264 帧间预测)'),
+                label: Text(_transportMode == 'tcp'
+                    ? '连接远程桌面 (TCP v4 · H.264)'
+                    : '连接远程桌面 (UDP v4 · H.264)'),
               ),
             ),
             if (widget.errorBanner != null && widget.errorBanner!.isNotEmpty) ...[

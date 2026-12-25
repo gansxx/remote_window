@@ -50,4 +50,37 @@ void main() {
     expect(legacy.flickerEventCount, 0);
     expect(legacy.renderMaxGapMs, 0);
   });
+
+  test('AppSettings and ClientStatus parse transport and clipboard fields', () {
+    final s = AppSettings.fromJson({
+      'preferred_transport': 'tcp',
+      'clipboard_sync_enabled': false,
+    });
+    expect(s.preferredTransport, 'tcp');
+    expect(s.clipboardSyncEnabled, false);
+    expect(s.toJson()['preferred_transport'], 'tcp');
+    expect(s.toJson()['clipboard_sync_enabled'], false);
+
+    final def = AppSettings.fromJson({});
+    expect(def.preferredTransport, 'udp');
+    expect(def.clipboardSyncEnabled, true);
+
+    final cs = ClientStatus.fromJson({
+      'phase': 'Connected',
+      'protocol_label': 'TCP v4',
+      'nack_sent_count': 4,
+      'freeze_hold_count': 2,
+      'clipboard_sync_count': 3,
+    });
+    expect(cs.protocolLabel, 'TCP v4');
+    expect(cs.nackSentCount, 4);
+    expect(cs.freezeHoldCount, 2);
+    expect(cs.clipboardSyncCount, 3);
+
+    final hs = HostStatus.fromJson({
+      'running': true,
+      'transport_proto': 'UDP+TCP',
+    });
+    expect(hs.transportProto, 'UDP+TCP');
+  });
 }

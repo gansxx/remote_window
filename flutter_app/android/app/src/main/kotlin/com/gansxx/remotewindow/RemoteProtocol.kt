@@ -1,8 +1,11 @@
 package com.gansxx.remotewindow
 
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.roundToInt
@@ -10,6 +13,9 @@ import kotlin.math.roundToInt
 const val PROTOCOL_VERSION: Int = 4
 const val DEFAULT_PORT: Int = 33990
 const val MAX_MESSAGE_SIZE: Int = 16 * 1024 * 1024
+const val MAX_TCP_FRAME_BYTES: Int = 2 * 1024 * 1024
+const val MAX_CLIPBOARD_BYTES: Int = 64 * 1024
+const val CLIPBOARD_CHUNK_BYTES: Int = 960
 
 const val AUDIO_CODEC_PCM16: Int = 0
 const val AUDIO_CODEC_ADPCM: Int = 1
@@ -78,6 +84,12 @@ sealed interface ControlCmd {
     data class PrivacyScreenState(val enabled: Boolean) : ControlCmd
     data class Notice(val text: String) : ControlCmd
     data object RequestKeyframe : ControlCmd
+    data class ClipboardChunk(
+        val transferId: Long,
+        val chunkIdx: Int,
+        val totalChunks: Int,
+        val data: ByteArray,
+    ) : ControlCmd
 }
 
 data class MouseRelEntry(val moveSeq: Long, val dx: Short, val dy: Short)
@@ -145,6 +157,11 @@ sealed interface UdpPayload {
         val data: ByteArray,
     ) : UdpPayload
 
+    data class VideoNack(
+        val frameSeq: Long,
+        val missingShards: List<Int>,
+    ) : UdpPayload
+
     fun typeId(): Int = when (this) {
         is AuthHello -> 0x0
         is AuthChallenge -> 0x1
@@ -160,6 +177,7 @@ sealed interface UdpPayload {
         is Feedback -> 0xB
         is AudioPacket -> 0xC
         is VideoShard -> 0xD
+        is VideoNack -> 0xE
     }
 }
 
@@ -396,6 +414,22 @@ object UdpWireCodec {
                     w.strU16(cmd.text)
                 }
                 ControlCmd.RequestKeyframe -> w.u8(6)
+                is ControlCmd.ClipboardChunk -> {
+                    w.u8(7)
+                    w.u32(cmd.transferId)
+                    w.u16(cmd.chunkIdx)
+                    w.u16(cmd.totalChunks)
+                    w.u16(cmd.data.size)
+                    w.bytes(cmd.data)
+                }
+            }
+            is UdpPayload.VideoNack -> {
+                w.u32(p.frameSeq)
+                val count = p.missingShards.size.coerceAtMost(32)
+                w.u8(count)
+                for (i in 0 until count) {
+                    w.u16(p.missingShards[i])
+                }
             }
             is UdpPayload.Ping -> w.u64(p.timestampMs)
             is UdpPayload.Pong -> w.u64(p.timestampMs)
@@ -451,6 +485,12 @@ object UdpWireCodec {
                     4 -> ControlCmd.PrivacyScreenState(r.bool())
                     5 -> ControlCmd.Notice(r.strU16())
                     6 -> ControlCmd.RequestKeyframe
+                    7 -> ControlCmd.ClipboardChunk(
+                        transferId = r.u32(),
+                        chunkIdx = r.u16(),
+                        totalChunks = r.u16(),
+                        data = r.bytes(r.u16()),
+                    )
                     else -> error("Unknown control cmd $cmdTag")
                 }
                 UdpPayload.Control(cmd)
@@ -472,6 +512,12 @@ object UdpWireCodec {
                 fecGroupSize = r.u8(),
                 data = r.bytes(r.u16()),
             )
+            0xE -> {
+                val frameSeq = r.u32()
+                val count = r.u8().coerceAtMost(32)
+                val missing = List(count) { r.u16() }
+                UdpPayload.VideoNack(frameSeq, missing)
+            }
             else -> error("Unsupported server UDP pktType $pktType")
         }
         return UdpPacket(flags, sessionId, seq, payload)
@@ -496,6 +542,76 @@ object UdpWireCodec {
             frameKind, effectiveQuality, capW, capH, encW, encH, rx, ry, rw, rh, data
         )
     }
+
+    fun writeFramedPacket(out: OutputStream, pkt: UdpPacket) {
+        val wire = encodePacket(pkt)
+        require(wire.size <= MAX_TCP_FRAME_BYTES) { "TCP frame too large: ${wire.size}" }
+        val lenBytes = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(wire.size).array()
+        out.write(lenBytes)
+        out.write(wire)
+        out.flush()
+    }
+
+    fun readFramedPacket(input: DataInputStream): UdpPacket {
+        val lenBytes = ByteArray(4)
+        input.readFully(lenBytes)
+        val len = ByteBuffer.wrap(lenBytes).order(ByteOrder.LITTLE_ENDIAN).int
+        require(len in 1..MAX_TCP_FRAME_BYTES) { "Invalid TCP frame length: $len" }
+        val buf = ByteArray(len)
+        input.readFully(buf)
+        return decodePacket(buf)
+    }
+}
+
+object ClipboardCodec {
+    fun sha256Hex(text: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val bytes = md.digest(text.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun splitChunks(text: String): List<Triple<Int, Int, ByteArray>> {
+        val raw = text.toByteArray(Charsets.UTF_8)
+        val clamped = if (raw.size <= MAX_CLIPBOARD_BYTES) raw else raw.copyOf(MAX_CLIPBOARD_BYTES)
+        if (clamped.isEmpty()) return listOf(Triple(0, 1, ByteArray(0)))
+        val parts = mutableListOf<ByteArray>()
+        var off = 0
+        while (off < clamped.size) {
+            val end = (off + CLIPBOARD_CHUNK_BYTES).coerceAtMost(clamped.size)
+            parts.add(clamped.copyOfRange(off, end))
+            off = end
+        }
+        val total = parts.size
+        return parts.mapIndexed { idx, bytes -> Triple(idx, total, bytes) }
+    }
+}
+
+class ClipboardReassembler {
+    private var activeId: Long = -1L
+    private var total = 0
+    private val chunks = sortedMapOf<Int, ByteArray>()
+
+    @Synchronized
+    fun pushChunk(transferId: Long, chunkIdx: Int, totalChunks: Int, data: ByteArray): String? {
+        if (totalChunks <= 0 || chunkIdx !in 0 until totalChunks) return null
+        if (activeId != transferId || total != totalChunks) {
+            activeId = transferId
+            total = totalChunks
+            chunks.clear()
+        }
+        chunks[chunkIdx] = data
+        if (chunks.size == total) {
+            val out = ByteArrayOutputStream()
+            for (i in 0 until total) {
+                chunks[i]?.let { out.write(it) }
+            }
+            activeId = -1L
+            total = 0
+            chunks.clear()
+            return out.toByteArray().toString(Charsets.UTF_8)
+        }
+        return null
+    }
 }
 
 class FecFrameReassembler {
@@ -508,6 +624,8 @@ class FecFrameReassembler {
         val received = arrayOfNulls<ByteArray>(dataShards)
         val parity = arrayOfNulls<ByteArray>(parityShards)
         var receivedCount = 0
+        var lastNackMs = 0L
+        var nackCount = 0
         var completed = false
     }
 
@@ -522,12 +640,41 @@ class FecFrameReassembler {
 
     data class PushResult(val completed: Pair<Long, ByteArray>?, val hadGap: Boolean)
 
+    @Synchronized
+    fun pendingNacks(nowMs: Long = System.currentTimeMillis()): List<Pair<Long, List<Int>>> {
+        val newest = maxOf(slots.keys.maxOrNull() ?: 0L, lastCompletedSeq)
+        val out = mutableListOf<Pair<Long, List<Int>>>()
+        for ((seq, slot) in slots) {
+            if (slot.completed || slot.receivedCount >= slot.dataShards || slot.nackCount >= 2) continue
+            val age = nowMs - slot.firstSeenMs
+            val firstDue = slot.nackCount == 0 && (age >= 12L || seq < newest)
+            val retryDue = slot.nackCount == 1 && (nowMs - slot.lastNackMs) >= 20L
+            if (firstDue || retryDue) {
+                val miss = mutableListOf<Int>()
+                for (i in 0 until slot.dataShards) {
+                    if (slot.received[i] == null) {
+                        miss.add(i)
+                        if (miss.size >= 32) break
+                    }
+                }
+                if (miss.isNotEmpty()) {
+                    slot.nackCount++
+                    slot.lastNackMs = nowMs
+                    out.add(seq to miss)
+                }
+            }
+        }
+        return out
+    }
+
+    @Synchronized
     fun pushShard(frameSeq: Long, shard: UdpPayload.VideoShard): PushResult {
-        if (frameSeq <= lastCompletedSeq || shard.dataShards <= 0) {
+        if ((frameSeq <= lastCompletedSeq && !slots.containsKey(frameSeq)) || shard.dataShards <= 0) {
             return PushResult(null, false)
         }
+        val now = System.currentTimeMillis()
         val slot = slots.getOrPut(frameSeq) {
-            Slot(shard.dataShards, shard.fecGroupSize, shard.parityShards)
+            Slot(shard.dataShards, shard.fecGroupSize, shard.parityShards, now)
         }
         if (slot.completed || slot.dataShards != shard.dataShards) {
             return PushResult(null, false)
@@ -583,20 +730,23 @@ class FecFrameReassembler {
                 if (c != null) out.write(c)
             }
             var hadGap = lastCompletedSeq > 0 && frameSeq > lastCompletedSeq + 1
-            val toRemove = slots.keys.filter { it <= frameSeq }
-            for (k in toRemove) {
+            slots.remove(frameSeq)
+            val expiredOlder = slots.entries.filter { it.key < frameSeq && now - it.value.firstSeenMs >= 60L }.map { it.key }
+            for (k in expiredOlder) {
                 val removed = slots.remove(k)
-                if (k < frameSeq && removed != null && !removed.completed) {
+                if (removed != null && !removed.completed) {
                     abandonedFrames++
                     hadGap = true
                 }
             }
-            lastCompletedSeq = frameSeq
+            if (slots.keys.any { it < frameSeq }) {
+                hadGap = false
+            }
+            if (frameSeq > lastCompletedSeq) lastCompletedSeq = frameSeq
             completedFrames++
             return PushResult(frameSeq to out.toByteArray(), hadGap)
         }
 
-        val now = System.currentTimeMillis()
         val stale = slots.entries.filter { it.key != frameSeq && now - it.value.firstSeenMs > 400L }.map { it.key }
         var hadStale = false
         for (k in stale) {

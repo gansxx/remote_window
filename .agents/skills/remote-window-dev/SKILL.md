@@ -15,10 +15,10 @@ description: >-
 
 | Layer | Location | Key Responsibilities |
 | :--- | :--- | :--- |
-| **Rust Core (UDP v4 + H.264)** | `src/` | `protocol.rs` (10B UDP v4 header, `UDP_FLAG_SUPPORT_H264`, XOR FEC), `codec.rs` (`H264Encoder`/`H264Decoder` via `openh264` + JPEG dirty-rect fallback), `host.rs` (depth-1 backpressure frame handoff, microsecond shard pacing, `OrderedInputBuffer`), `client.rs` (ordered inter-frame queue, P95 decode & render-gap telemetry), `capture/` (DXGI black-frame guard + GDI auto-recovery every 3s), `diagnostics.rs` (`diagnostics.jsonl` rolling ring logger), `ffi.rs` (`rw_client_poll_frame_rgba`, diagnostics & version exports). |
-| **Flutter Shared UI** | `flutter_app/lib/` | `services/remote_bridge.dart` (Windows FFI + Android MethodChannel), `services/update_policy.dart` & `github_updater.dart` (GitHub Releases self-updater), `input/remote_input_controller.dart` (single-arena Touch/Trackpad long-press + drag + hold-repeat virtual keys + sticky modifiers), `pages/viewer_page.dart` (`RepaintBoundary`-isolated `Texture` + non-reflow HUD overlay), `pages/logs_page.dart` (Session Summary + Flicker/Loss Diagnostic Timeline). |
-| **Flutter Windows Native** | `flutter_app/windows/runner/` | `remote_texture_plugin.cpp` (`flutter::PixelBufferTexture` double-buffered RGBA swap, `WM_INPUT` raw mouse, `isRepeat` pass-through, foreground-only `WH_KEYBOARD_LL` system shortcut hook, detached PowerShell self-updater). |
-| **Flutter Android Native** | `flutter_app/android/app/src/main/kotlin/com/gansxx/remotewindow/` | `RemoteSessionPlugin.kt` (`TextureRegistry.SurfaceProducer` + low-latency `MediaCodec("video/avc")` zero-copy GPU rendering, single ordered UDP TX channel), `RemoteProtocol.kt`, `AndroidAudioPlayer.kt`, `DiagnosticsStore.kt`, `FileProvider` APK installer. |
+| **Rust Core (UDP+TCP v4 + H.264)** | `src/` | `protocol.rs` (10B v4 header, `UDP_FLAG_SUPPORT_H264`, XOR FEC, `VideoNack` ARQ, 60ms reassembly grace, 4B LE TCP framing), `codec.rs` (`H264Encoder`/`H264Decoder` via `openh264` + JPEG dirty-rect fallback), `clipboard.rs` (Win32 clipboard + SHA-256 echo suppression + chunking), `host.rs` (dual UDP+TCP listener on same port, depth-1 backpressure frame handoff, 8-frame NACK ring buffer, microsecond shard pacing, `OrderedInputBuffer`), `client.rs` (`DirectUdp`/`DirectTcp` dispatch, strict freeze-hold on loss, 350ms IDR cooldown, P95 decode & render-gap telemetry), `capture/` (DXGI black-frame guard + GDI auto-recovery every 3s), `diagnostics.rs` (`diagnostics.jsonl` rolling ring logger), `ffi.rs` (`rw_client_connect_ex`, clipboard exports, `rw_client_poll_frame_rgba`). |
+| **Flutter Shared UI** | `flutter_app/lib/` | `services/remote_bridge.dart` (Windows FFI + Android MethodChannel, UDP/TCP probe & connect, clipboard sync), `services/update_policy.dart` & `github_updater.dart` (GitHub Releases self-updater), `input/remote_input_controller.dart` (single-arena Touch/Trackpad long-press + drag + hold-repeat virtual keys + sticky modifiers), `pages/viewer_page.dart` (`AspectRatio` + `RepaintBoundary`-isolated `Texture`, non-reflow HUD showing UDP/TCP, NACK, freeze-hold, clipboard sync toggle/push), `pages/logs_page.dart` (UDP vs TCP color-coded Session Summary + Flicker/Loss Diagnostic Timeline). |
+| **Flutter Windows Native** | `flutter_app/windows/runner/` | `remote_texture_plugin.cpp` (`flutter::PixelBufferTexture` double-buffered RGBA swap with 1x1 dark placeholder, `WM_INPUT` raw mouse, `isRepeat` pass-through, foreground-only `WH_KEYBOARD_LL` system shortcut hook, detached PowerShell self-updater). |
+| **Flutter Android Native** | `flutter_app/android/app/src/main/kotlin/com/gansxx/remotewindow/` | `RemoteSessionPlugin.kt` (`TextureRegistry.SurfaceProducer` + low-latency `MediaCodec("video/avc")` with SPS/PPS `csd-0`/`csd-1`, `codec.flush()` on IDR recovery, `INFO_OUTPUT_FORMAT_CHANGED` loop, UDP FEC+NACK & TCP v4 dual transport, `ClipboardManager` sync), `RemoteProtocol.kt`, `AndroidAudioPlayer.kt`, `DiagnosticsStore.kt`, `FileProvider` APK installer. |
 | **CI/CD & Versioning** | `scripts/bump-version.mjs`, `.github/workflows/` | Automated semver bumping across `Cargo.toml`, `Cargo.lock`, `flutter_app/pubspec.yaml`, and `flutter_app/android/app/build.gradle.kts`; publishes Windows & Android release assets to GitHub Releases. |
 
 ---
@@ -52,6 +52,12 @@ Key codes to watch:
 - `keyframe_storm`: ≥ 3 keyframe/IDR requests within 2s.
 - `input_reorder`: Reliable input sequence gap skipped after 40ms timeout.
 - `perf_sample`: Periodic 1s telemetry (`fps`, `rtt_ms`, `loss_pct`, `kbps`, `decode_p95_ms`, `render_max_gap_ms`, `codec_mode`, `fec_group_size`).
+
+Key A/B comparison & anti-flicker metrics (`ClientStatus` / HUD):
+- `protocol_label`: `UDP v4` (always-on light FEC `1/8`, selective `VideoNack` ARQ, 60ms reassembly grace) vs `TCP v4` (same port `33990`, 32KB framed shards, `TCP_NODELAY`, zero loss).
+- `nack_sent_count`: Missing shard fast-retransmit requests sent by UDP client (12ms trigger, 20ms retry, max 2).
+- `freeze_hold_count`: Times unrecoverable loss held the last good frame instead of clearing/corrupting/flickering the screen (350ms IDR request cooldown).
+- `clipboard_sync_count`: Bidirectional plain-text clipboard sync transfers (64KB max, 960B UTF-8 chunks, SHA-256 anti-echo).
 
 ### PowerShell 5.1 Quick Analysis Commands
 

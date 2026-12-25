@@ -232,6 +232,88 @@ fn end_to_end_udp_v4_auth_fec_dirty_rect_audio_mouse_and_passwordless_reconnect(
 }
 
 #[test]
+fn end_to_end_tcp_v4_h264_and_clipboard_sync() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let capturer_factory: CapturerFactory =
+        Arc::new(|| Ok(Box::new(SyntheticCapturer::new(320, 240))));
+    let audio_factory: AudioCapturerFactory =
+        Arc::new(|| Ok(Box::new(SyntheticAudioCapturer::new())));
+
+    let mut host = HostHandle::start_with_factories(
+        HostConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            password: "tcp-pass-99".to_string(),
+            persist_trust: false,
+        },
+        capturer_factory,
+        audio_factory,
+        rt.handle(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let listen_addr = loop {
+        let st = host.status();
+        if !st.listening_addr.is_empty() {
+            assert_eq!(st.transport_proto, "UDP+TCP");
+            break st.listening_addr;
+        }
+        assert!(Instant::now() < deadline, "host failed to start listening");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let client = ClientHandle::connect_ex(
+        Endpoint::DirectTcp { addr: listen_addr },
+        "tcp-pass-99".to_string(),
+        None,
+        "tcp-client-01".to_string(),
+        "TCP-Test".to_string(),
+        StreamConfig {
+            jpeg_quality: 75,
+            target_fps: 24,
+            scale_percent: 100,
+            audio_enabled: true,
+        },
+        false,
+        None,
+        rt.handle(),
+    );
+
+    let frame_deadline = Instant::now() + Duration::from_secs(8);
+    let mut sent_clip = false;
+    while Instant::now() < frame_deadline {
+        match client.state() {
+            ClientState::Disconnected(r) => panic!("TCP client disconnected: {r:?}"),
+            ClientState::Connected => {
+                if !sent_clip {
+                    client.send_clipboard_text("Hello TCP Clipboard 中文".to_string());
+                    sent_clip = true;
+                }
+                let st = client.stats();
+                if st.total_video_frames >= 3 && st.rtt_ms.is_some() {
+                    assert_eq!(st.protocol_label, "TCP v4");
+                    assert_eq!(st.codec_mode, "H264");
+                    assert_eq!(st.loss_rate_pct, 0.0);
+                    assert!(st.link_info.mode_label.contains("TCP"));
+                    assert!(st.clipboard_sync_count >= 1);
+                    break;
+                }
+            }
+            ClientState::Connecting => {}
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let st = client.stats();
+    assert!(st.total_video_frames >= 3, "expected >=3 H.264 frames over TCP v4, got {}", st.total_video_frames);
+
+    client.disconnect();
+    host.stop();
+}
+
+#[test]
 fn ordered_input_buffer_delivers_out_of_order_key_events_in_sequence() {
     let mut buf = OrderedInputBuffer::new();
     let t0 = Instant::now();

@@ -120,6 +120,7 @@ class ViewerPage extends StatefulWidget {
 class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   final _bridge = RemoteBridge.instance;
   final ValueNotifier<ClientStatus> _statusNotifier = ValueNotifier(const ClientStatus());
+  final ValueNotifier<double> _aspectNotifier = ValueNotifier(16.0 / 9.0);
   final ValueNotifier<Offset?> _longPressRing = ValueNotifier(null);
   final FocusNode _focusNode = FocusNode();
 
@@ -133,6 +134,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   final bool _controlEnabled = true;
   bool _kbHookEnabled = false;
   bool _relativeMouseMode = true;
+  bool _clipboardSyncEnabled = true;
   bool _recordedDevice = false;
   bool _finished = false;
   final GlobalKey _textureKey = GlobalKey();
@@ -142,6 +144,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _cfg = widget.args.config;
+    _clipboardSyncEnabled = widget.args.clipboardSyncEnabled;
     _input = RemoteInputController(
       sink: _BridgeInputSink(_bridge),
       onLongPressVisual: (pos) => _longPressRing.value = pos,
@@ -193,6 +196,8 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) {
       _input.releaseAll();
+    } else if (_clipboardSyncEnabled && !_finished) {
+      _bridge.syncClipboardNow();
     }
   }
 
@@ -208,6 +213,7 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     _bridge.disposeTexture();
     _bridge.setNativeCallbacks();
     _statusNotifier.dispose();
+    _aspectNotifier.dispose();
     _longPressRing.dispose();
     _focusNode.dispose();
     super.dispose();
@@ -218,6 +224,12 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
     final st = await _bridge.getClientStatus();
     if (!mounted || _finished) return;
     _statusNotifier.value = st;
+    if (st.captureWidth > 0 && st.captureHeight > 0) {
+      final nextAspect = st.captureWidth / st.captureHeight;
+      if ((nextAspect - _aspectNotifier.value).abs() > 0.001) {
+        _aspectNotifier.value = nextAspect;
+      }
+    }
 
     if (st.phase == 'Disconnected') {
       _finish(st.error);
@@ -306,9 +318,18 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
                       }
                     },
                     child: RepaintBoundary(
-                      child: SizedBox.expand(
-                        key: _textureKey,
-                        child: Texture(textureId: _textureId, filterQuality: FilterQuality.low),
+                      child: ValueListenableBuilder<double>(
+                        valueListenable: _aspectNotifier,
+                        builder: (_, aspect, child) {
+                          return AspectRatio(
+                            aspectRatio: aspect,
+                            child: child,
+                          );
+                        },
+                        child: SizedBox.expand(
+                          key: _textureKey,
+                          child: Texture(textureId: _textureId, filterQuality: FilterQuality.low),
+                        ),
                       ),
                     ),
                   )
@@ -354,7 +375,9 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
                         children: [
                           const CircularProgressIndicator(),
                           const SizedBox(height: 12),
-                          Text(st.phase == 'Connecting' ? '正在通过 UDP v4 连接...' : '等待首帧 H.264 画面...'),
+                          Text(st.phase == 'Connecting'
+                              ? '正在通过 ${widget.args.transportMode.toUpperCase()} v4 连接...'
+                              : '等待首帧 H.264 画面...'),
                         ],
                       ),
                     ),
@@ -424,14 +447,15 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
-                        st.codecMode.isEmpty ? 'UDP v4' : st.codecMode,
+                        '${st.protocolLabel.isEmpty ? "UDP v4" : st.protocolLabel} / ${st.codecMode.isEmpty ? "H264" : st.codecMode}',
                         style: const TextStyle(fontSize: 11, color: Colors.lightBlueAccent, fontWeight: FontWeight.bold),
                       ),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        '${st.fps.toStringAsFixed(0)} FPS · RTT ${st.rttMs ?? "--"}ms · ↓${st.kbps.toStringAsFixed(0)} KB/s · Q${st.effectiveQuality} FEC:${st.fecGroupSize == 0 ? "关" : "1/${st.fecGroupSize}"}',
+                        '${st.fps.toStringAsFixed(0)} FPS · RTT ${st.rttMs ?? "--"}ms · ↓${st.kbps.toStringAsFixed(0)} KB/s · Q${st.effectiveQuality} '
+                        '${st.protocolLabel.contains("TCP") ? "TCP可靠" : "FEC:${st.fecGroupSize == 0 ? "关" : "1/${st.fecGroupSize}"} NACK:${st.nackSentCount} 定格:${st.freezeHoldCount}"}',
                         style: const TextStyle(fontSize: 11, color: Colors.white),
                         overflow: TextOverflow.ellipsis,
                       ),
@@ -510,6 +534,33 @@ class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
                         _syncNativeCapture();
                       },
                     ),
+                  IconButton(
+                    tooltip: _clipboardSyncEnabled ? '双端剪贴板同步：开启' : '双端剪贴板同步：关闭',
+                    icon: Icon(
+                      Icons.content_paste,
+                      color: _clipboardSyncEnabled ? kAccentGreen : Colors.white54,
+                      size: 20,
+                    ),
+                    onPressed: () {
+                      setState(() => _clipboardSyncEnabled = !_clipboardSyncEnabled);
+                      _bridge.setClipboardSync(_clipboardSyncEnabled);
+                    },
+                  ),
+                  IconButton(
+                    tooltip: '立即同步本机剪贴板到远端',
+                    icon: const Icon(Icons.content_paste_go, size: 20),
+                    onPressed: () async {
+                      await _bridge.syncClipboardNow();
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('已推送本机剪贴板'),
+                            duration: Duration(seconds: 1),
+                          ),
+                        );
+                      }
+                    },
+                  ),
                   IconButton(
                     tooltip: '声音开关',
                     icon: Icon(_cfg.audioEnabled ? Icons.volume_up : Icons.volume_off, size: 20),

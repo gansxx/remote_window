@@ -168,6 +168,22 @@ class _LogsPageState extends State<LogsPage> with SingleTickerProviderStateMixin
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                         decoration: BoxDecoration(
+                          color: (item.linkMode.contains('TCP') ? kAccentGreen : kAccentAmber).withValues(alpha: 0.2),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          item.linkMode.contains('TCP') ? 'TCP v4' : 'UDP v4',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: item.linkMode.contains('TCP') ? kAccentGreen : kAccentAmber,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
                           color: kAccentBlue.withValues(alpha: 0.2),
                           borderRadius: BorderRadius.circular(8),
                         ),

@@ -497,7 +497,7 @@ impl H264Encoder {
             || self.width != width
             || self.height != height
             || self.target_fps != fps
-            || (self.target_bitrate > 0 && br_diff * 4 >= self.target_bitrate);
+            || (self.target_bitrate > 0 && br_diff * 2 >= self.target_bitrate);
 
         if need_recreate {
             let api = OpenH264API::from_source();

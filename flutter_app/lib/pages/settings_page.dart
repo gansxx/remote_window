@@ -121,6 +121,26 @@ class _SettingsPageState extends State<SettingsPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text('常规设置', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                  title: const Text('默认传输协议'),
+                  subtitle: const Text('UDP 延迟更低；TCP 无丢包闪屏，适合弱网/对比测试', style: TextStyle(fontSize: 12, color: Colors.white60)),
+                  trailing: SegmentedButton<String>(
+                    segments: const [
+                      ButtonSegment(value: 'udp', label: Text('UDP', style: TextStyle(fontSize: 12))),
+                      ButtonSegment(value: 'tcp', label: Text('TCP', style: TextStyle(fontSize: 12))),
+                    ],
+                    selected: {_settings.preferredTransport == 'tcp' ? 'tcp' : 'udp'},
+                    onSelectionChanged: (sel) => setState(() => _settings.preferredTransport = sel.first),
+                    style: const ButtonStyle(visualDensity: VisualDensity.compact),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('默认开启双端剪贴板同步'),
+                  subtitle: const Text('连接期间自动同步纯文本剪贴板（SHA-256 防回环）', style: TextStyle(fontSize: 12, color: Colors.white60)),
+                  value: _settings.clipboardSyncEnabled,
+                  onChanged: (v) => setState(() => _settings.clipboardSyncEnabled = v),
+                ),
                 SwitchListTile(
                   title: const Text('默认开启音频传输'),
                   value: _settings.audioEnabled,

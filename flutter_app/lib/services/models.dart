@@ -37,6 +37,7 @@ class HostStatus {
   const HostStatus({
     this.running = false,
     this.listeningAddr = '',
+    this.transportProto = '',
     this.activeClient,
     this.linkMode,
     this.captureEngine,
@@ -57,6 +58,7 @@ class HostStatus {
 
   final bool running;
   final String listeningAddr;
+  final String transportProto;
   final String? activeClient;
   final String? linkMode;
   final String? captureEngine;
@@ -77,6 +79,7 @@ class HostStatus {
   factory HostStatus.fromJson(Map<String, dynamic> j) => HostStatus(
         running: j['running'] == true,
         listeningAddr: (j['listening_addr'] ?? '').toString(),
+        transportProto: (j['transport_proto'] ?? '').toString(),
         activeClient: j['active_client']?.toString(),
         linkMode: j['link_mode']?.toString(),
         captureEngine: j['capture_engine']?.toString(),
@@ -130,6 +133,9 @@ class ClientStatus {
     this.abandonedFrames = 0,
     this.decodeP95Ms = 0,
     this.renderMaxGapMs = 0,
+    this.nackSentCount = 0,
+    this.freezeHoldCount = 0,
+    this.clipboardSyncCount = 0,
   });
 
   final String phase;
@@ -164,6 +170,9 @@ class ClientStatus {
   final int abandonedFrames;
   final double decodeP95Ms;
   final int renderMaxGapMs;
+  final int nackSentCount;
+  final int freezeHoldCount;
+  final int clipboardSyncCount;
 
   factory ClientStatus.fromJson(Map<String, dynamic> j) => ClientStatus(
         phase: (j['phase'] ?? 'Idle').toString(),
@@ -200,6 +209,9 @@ class ClientStatus {
         abandonedFrames: (j['abandoned_frames'] as num?)?.toInt() ?? 0,
         decodeP95Ms: (j['decode_p95_ms'] as num?)?.toDouble() ?? 0,
         renderMaxGapMs: (j['render_max_gap_ms'] as num?)?.toInt() ?? 0,
+        nackSentCount: (j['nack_sent_count'] as num?)?.toInt() ?? 0,
+        freezeHoldCount: (j['freeze_hold_count'] as num?)?.toInt() ?? 0,
+        clipboardSyncCount: (j['clipboard_sync_count'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -284,6 +296,8 @@ class AppSettings {
     this.audioEnabled = true,
     this.sessionLoggingEnabled = true,
     this.minimizeToTrayOnClose = true,
+    this.preferredTransport = 'udp',
+    this.clipboardSyncEnabled = true,
     this.clientId = '',
     List<DeviceEntry>? devices,
     List<TrustedClient>? trustedClients,
@@ -297,6 +311,8 @@ class AppSettings {
   bool audioEnabled;
   bool sessionLoggingEnabled;
   bool minimizeToTrayOnClose;
+  String preferredTransport;
+  bool clipboardSyncEnabled;
   String clientId;
   List<DeviceEntry> devices;
   List<TrustedClient> trustedClients;
@@ -309,6 +325,11 @@ class AppSettings {
         audioEnabled: j['audio_enabled'] != false,
         sessionLoggingEnabled: j['session_logging_enabled'] != false,
         minimizeToTrayOnClose: j['minimize_to_tray_on_close'] != false,
+        preferredTransport:
+            (j['preferred_transport'] ?? 'udp').toString().toLowerCase() == 'tcp'
+                ? 'tcp'
+                : 'udp',
+        clipboardSyncEnabled: j['clipboard_sync_enabled'] != false,
         clientId: (j['client_id'] ?? '').toString(),
         devices: (j['devices'] as List<dynamic>?)
                 ?.whereType<Map<String, dynamic>>()
@@ -330,6 +351,8 @@ class AppSettings {
         'audio_enabled': audioEnabled,
         'session_logging_enabled': sessionLoggingEnabled,
         'minimize_to_tray_on_close': minimizeToTrayOnClose,
+        'preferred_transport': preferredTransport,
+        'clipboard_sync_enabled': clipboardSyncEnabled,
         'client_id': clientId,
         'devices': devices.map((e) => e.toJson()).toList(),
         'trusted_clients': trustedClients.map((e) => e.toJson()).toList(),
@@ -468,12 +491,16 @@ class ConnectArgs {
     required this.password,
     this.trustToken,
     required this.config,
+    this.transportMode = 'udp',
+    this.clipboardSyncEnabled = true,
   });
 
   final String addr;
   final String password;
   final String? trustToken;
   final StreamConfig config;
+  final String transportMode;
+  final bool clipboardSyncEnabled;
 }
 
 String formatBytes(int bytes) {

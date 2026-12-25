@@ -14,6 +14,9 @@ pub enum Endpoint {
     DirectUdp {
         addr: String,
     },
+    DirectTcp {
+        addr: String,
+    },
     /// Reserved for future public relay / rendezvous server support.
     Relay {
         server_addr: String,
@@ -36,8 +39,12 @@ pub struct LinkInfo {
 }
 
 pub fn classify_link_type(peer_ip: &str, is_relay: bool) -> String {
+    classify_link_type_with_proto(peer_ip, is_relay, "UDP")
+}
+
+pub fn classify_link_type_with_proto(peer_ip: &str, is_relay: bool, proto: &str) -> String {
     if is_relay {
-        return "公网中继 (Relay UDP)".to_string();
+        return format!("公网中继 (Relay {proto})");
     }
     let ip_str = peer_ip
         .split(':')
@@ -46,19 +53,19 @@ pub fn classify_link_type(peer_ip: &str, is_relay: bool) -> String {
         .trim_matches(|c| c == '[' || c == ']');
     if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
         if ip.is_loopback() {
-            return "本机回环 (Loopback UDP)".to_string();
+            return format!("本机回环 (Loopback {proto})");
         }
         if let std::net::IpAddr::V4(v4) = ip {
             let [a, b, _, _] = v4.octets();
             if a == 100 && (64..=127).contains(&b) {
-                return "Tailscale / 虚拟专网 (UDP)".to_string();
+                return format!("Tailscale / 虚拟专网 ({proto})");
             }
             if a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b)) {
-                return "局域网直连 (LAN Direct UDP)".to_string();
+                return format!("局域网直连 (LAN Direct {proto})");
             }
         }
     }
-    "公网直连 (Direct UDP)".to_string()
+    format!("公网直连 (Direct {proto})")
 }
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}

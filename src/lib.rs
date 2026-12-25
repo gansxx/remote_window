@@ -2,6 +2,7 @@ pub mod audio;
 pub mod auth;
 pub mod capture;
 pub mod client;
+pub mod clipboard;
 pub mod codec;
 pub mod diagnostics;
 pub mod ffi;

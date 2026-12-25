@@ -12,6 +12,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const PROTOCOL_VERSION: u16 = 4;
 pub const DEFAULT_PORT: u16 = 33990;
@@ -19,6 +20,9 @@ pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 /// Maximum payload bytes inside a `VideoShard` so total UDP datagram stays <= 1200 bytes
 /// (MTU-safe even over VPN/PPPoE/Tailscale tunnels).
 pub const UDP_VIDEO_SHARD_PAYLOAD: usize = 1140;
+/// Larger video shard size used over TCP (no MTU fragmentation risk, zero FEC overhead).
+pub const TCP_VIDEO_SHARD_PAYLOAD: usize = 32768;
+pub const MAX_TCP_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 pub const AUDIO_CODEC_PCM16: u8 = 0;
 pub const AUDIO_CODEC_ADPCM: u8 = 1;
@@ -126,6 +130,7 @@ pub enum ClientMessage {
     SetPrivacyScreen(bool),
     LockRemoteWorkstation,
     RequestKeyframe,
+    ClipboardText(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +142,12 @@ pub enum ControlCmd {
     PrivacyScreenState(bool),
     Notice(String),
     RequestKeyframe,
+    ClipboardChunk {
+        transfer_id: u32,
+        chunk_idx: u16,
+        total_chunks: u16,
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +229,10 @@ pub enum UdpPayload {
         fec_group_size: u8,
         data: Vec<u8>,
     },
+    VideoNack {
+        frame_seq: u32,
+        missing_shards: Vec<u16>,
+    },
 }
 
 impl UdpPayload {
@@ -237,6 +252,7 @@ impl UdpPayload {
             UdpPayload::Feedback { .. } => 0xB,
             UdpPayload::AudioPacket { .. } => 0xC,
             UdpPayload::VideoShard { .. } => 0xD,
+            UdpPayload::VideoNack { .. } => 0xE,
         }
     }
 }
@@ -388,6 +404,22 @@ impl UdpPacket {
                     write_str_u16(&mut out, text)?;
                 }
                 ControlCmd::RequestKeyframe => out.push(6),
+                ControlCmd::ClipboardChunk {
+                    transfer_id,
+                    chunk_idx,
+                    total_chunks,
+                    data,
+                } => {
+                    if data.len() > u16::MAX as usize {
+                        bail!("clipboard chunk too large: {}", data.len());
+                    }
+                    out.push(7);
+                    out.extend_from_slice(&transfer_id.to_le_bytes());
+                    out.extend_from_slice(&chunk_idx.to_le_bytes());
+                    out.extend_from_slice(&total_chunks.to_le_bytes());
+                    out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+                    out.extend_from_slice(data);
+                }
             },
             UdpPayload::Ping { timestamp_ms } => {
                 out.extend_from_slice(&timestamp_ms.to_le_bytes());
@@ -443,6 +475,17 @@ impl UdpPacket {
                 out.push(*fec_group_size);
                 out.extend_from_slice(&(data.len() as u16).to_le_bytes());
                 out.extend_from_slice(data);
+            }
+            UdpPayload::VideoNack {
+                frame_seq,
+                missing_shards,
+            } => {
+                out.extend_from_slice(&frame_seq.to_le_bytes());
+                let count = missing_shards.len().min(32) as u8;
+                out.push(count);
+                for &idx in missing_shards.iter().take(32) {
+                    out.extend_from_slice(&idx.to_le_bytes());
+                }
             }
         }
 
@@ -577,6 +620,19 @@ impl UdpPacket {
                     4 => ControlCmd::PrivacyScreenState(r.u8()? != 0),
                     5 => ControlCmd::Notice(r.str_u16()?),
                     6 => ControlCmd::RequestKeyframe,
+                    7 => {
+                        let transfer_id = r.u32()?;
+                        let chunk_idx = r.u16()?;
+                        let total_chunks = r.u16()?;
+                        let len = r.u16()? as usize;
+                        let data = r.bytes(len)?.to_vec();
+                        ControlCmd::ClipboardChunk {
+                            transfer_id,
+                            chunk_idx,
+                            total_chunks,
+                            data,
+                        }
+                    }
                     _ => bail!("invalid ControlCmd tag {cmd_tag}"),
                 };
                 UdpPayload::Control(cmd)
@@ -623,6 +679,18 @@ impl UdpPacket {
                     parity_shards,
                     fec_group_size,
                     data,
+                }
+            }
+            0xE => {
+                let frame_seq = r.u32()?;
+                let count = (r.u8()? as usize).min(32);
+                let mut missing_shards = Vec::with_capacity(count);
+                for _ in 0..count {
+                    missing_shards.push(r.u16()?);
+                }
+                UdpPayload::VideoNack {
+                    frame_seq,
+                    missing_shards,
                 }
             }
             _ => bail!("unknown UDP packet type 0x{pkt_type:X}"),
@@ -796,6 +864,8 @@ struct FrameAssemblySlot {
     received_data_count: usize,
     parity: Vec<Option<Vec<u8>>>,
     first_seen: Instant,
+    last_nack_at: Option<Instant>,
+    nack_count: u8,
     completed: bool,
 }
 
@@ -806,7 +876,8 @@ pub struct ReassembleStats {
     pub fec_recovered_shards: u64,
 }
 
-/// Client-side jitter-tolerant UDP video frame reassembler with XOR FEC recovery and frame abandonment.
+/// Client-side jitter-tolerant UDP video frame reassembler with XOR FEC recovery,
+/// selective VideoNack fast retransmission, and 60ms grace window to favor brief pause over flicker.
 pub struct FrameReassembler {
     slots: BTreeMap<u32, FrameAssemblySlot>,
     last_completed_seq: u32,
@@ -828,6 +899,48 @@ impl FrameReassembler {
         }
     }
 
+    /// Returns `(frame_seq, missing_data_shard_indices)` for incomplete frames eligible for VideoNack.
+    /// Triggers after 12ms (or immediately when a newer frame has arrived), retries every 20ms, max 2 NACKs.
+    pub fn pending_nacks(&mut self, now: Instant) -> Vec<(u32, Vec<u16>)> {
+        let newest_seq = self
+            .slots
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(self.last_completed_seq);
+        let mut out = Vec::new();
+        for (&seq, slot) in self.slots.iter_mut() {
+            if slot.completed || slot.received_data_count >= slot.data_shards as usize || slot.nack_count >= 2 {
+                continue;
+            }
+            let age = now.duration_since(slot.first_seen);
+            let newer_exists = seq < newest_seq;
+            let first_due = slot.nack_count == 0 && (age >= Duration::from_millis(12) || newer_exists);
+            let retry_due = slot.nack_count == 1
+                && slot
+                    .last_nack_at
+                    .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(20));
+            if first_due || retry_due {
+                let mut missing = Vec::new();
+                for (i, item) in slot.received.iter().enumerate() {
+                    if item.is_none() {
+                        missing.push(i as u16);
+                        if missing.len() >= 32 {
+                            break;
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    slot.nack_count += 1;
+                    slot.last_nack_at = Some(now);
+                    out.push((seq, missing));
+                }
+            }
+        }
+        out
+    }
+
     /// Inserts an incoming `VideoShard`.
     /// Returns `(Some((frame_seq, reassembled_bytes)), had_frame_gap)` when a frame finishes.
     pub fn push_shard(
@@ -839,7 +952,31 @@ impl FrameReassembler {
         fec_group_size: u8,
         data: Vec<u8>,
     ) -> (Option<(u32, Vec<u8>)>, bool) {
-        if frame_seq <= self.last_completed_seq || data_shards == 0 {
+        self.push_shard_at(
+            frame_seq,
+            shard_idx,
+            data_shards,
+            parity_shards,
+            fec_group_size,
+            data,
+            Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_shard_at(
+        &mut self,
+        frame_seq: u32,
+        shard_idx: u16,
+        data_shards: u16,
+        parity_shards: u8,
+        fec_group_size: u8,
+        data: Vec<u8>,
+        now: Instant,
+    ) -> (Option<(u32, Vec<u8>)>, bool) {
+        if (frame_seq <= self.last_completed_seq && !self.slots.contains_key(&frame_seq))
+            || data_shards == 0
+        {
             return (None, false);
         }
 
@@ -849,7 +986,9 @@ impl FrameReassembler {
             received: vec![None; data_shards as usize],
             received_data_count: 0,
             parity: vec![None; parity_shards as usize],
-            first_seen: Instant::now(),
+            first_seen: now,
+            last_nack_at: None,
+            nack_count: 0,
             completed: false,
         });
 
@@ -927,28 +1066,39 @@ impl FrameReassembler {
             let expected_next = self.last_completed_seq + 1;
             let mut gap = self.last_completed_seq > 0 && frame_seq > expected_next;
 
-            // Abandon any older incomplete frames once a newer frame completes (Moonlight style!).
+            // Remove completed frame and older frames ONLY if they exceeded the 60ms grace period
+            // (prevents false abandonment during brief Wi-Fi jitter / NACK recovery).
+            self.slots.remove(&frame_seq);
             let old_keys: Vec<u32> = self
                 .slots
-                .keys()
-                .copied()
-                .filter(|&k| k <= frame_seq)
+                .iter()
+                .filter_map(|(&k, s)| {
+                    if k < frame_seq && now.duration_since(s.first_seen) >= Duration::from_millis(60) {
+                        Some(k)
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             for k in old_keys {
                 if let Some(removed) = self.slots.remove(&k) {
-                    if k < frame_seq && !removed.completed {
+                    if !removed.completed {
                         self.stats.abandoned_frames += 1;
                         gap = true;
                     }
                 }
             }
-            self.last_completed_seq = frame_seq;
+            // If an older frame is still within its 60ms grace window, do NOT raise a false gap yet.
+            let still_waiting_older = self.slots.keys().any(|&k| k < frame_seq);
+            if still_waiting_older {
+                gap = false;
+            }
+            self.last_completed_seq = self.last_completed_seq.max(frame_seq);
             self.stats.completed_frames += 1;
             return (Some((frame_seq, full)), gap);
         }
 
         // Prune very stale incomplete frames (> 400ms) even if nothing newer completed yet.
-        let now = Instant::now();
         let stale: Vec<u32> = self
             .slots
             .iter()
@@ -969,6 +1119,34 @@ impl FrameReassembler {
 
         (None, had_stale)
     }
+}
+
+/// Writes a length-prefixed `UdpPacket` over a TCP stream (`[u32 LE len][packet bytes]`).
+pub async fn write_framed_packet<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    pkt: &UdpPacket,
+) -> Result<()> {
+    let wire = pkt.encode()?;
+    if wire.len() > MAX_TCP_FRAME_BYTES {
+        bail!("TCP framed packet exceeds limit: {} bytes", wire.len());
+    }
+    let len = (wire.len() as u32).to_le_bytes();
+    writer.write_all(&len).await?;
+    writer.write_all(&wire).await?;
+    Ok(())
+}
+
+/// Reads a length-prefixed `UdpPacket` from a TCP stream (`[u32 LE len][packet bytes]`).
+pub async fn read_framed_packet<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<UdpPacket> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_TCP_FRAME_BYTES {
+        bail!("invalid TCP framed packet length: {len}");
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    UdpPacket::decode(&buf)
 }
 
 pub fn norm_to_u16(v: f32) -> u16 {
@@ -1211,5 +1389,52 @@ mod tests {
         assert_eq!(decoded.rect_x, 128);
         assert_eq!(decoded.rect_w, 320);
         assert_eq!(decoded.jpeg_data, jpeg);
+    }
+
+    #[test]
+    fn video_nack_and_clipboard_chunk_roundtrip() {
+        let nack = UdpPacket {
+            flags: 0,
+            session_id: 9,
+            seq: 3,
+            payload: UdpPayload::VideoNack {
+                frame_seq: 55,
+                missing_shards: vec![1, 4, 7],
+            },
+        };
+        let bytes = nack.encode().unwrap();
+        assert_eq!(UdpPacket::decode(&bytes).unwrap(), nack);
+
+        let chunk = UdpPacket {
+            flags: 0,
+            session_id: 9,
+            seq: 4,
+            payload: UdpPayload::Control(ControlCmd::ClipboardChunk {
+                transfer_id: 12,
+                chunk_idx: 0,
+                total_chunks: 2,
+                data: b"hello".to_vec(),
+            }),
+        };
+        let cbytes = chunk.encode().unwrap();
+        assert_eq!(UdpPacket::decode(&cbytes).unwrap(), chunk);
+    }
+
+    #[test]
+    fn reassembler_grace_period_and_nack_avoid_abandonment() {
+        let mut r = FrameReassembler::new();
+        let t0 = Instant::now();
+        // Frame 1 arrives with shard 0 only (missing shard 1)
+        let (done1, gap1) = r.push_shard_at(1, 0, 2, 0, 0, vec![1, 2], t0);
+        assert!(done1.is_none() && !gap1);
+
+        // Frame 2 completes 5ms later (within 60ms grace period)
+        let (done2, gap2) = r.push_shard_at(2, 0, 1, 0, 0, vec![9], t0 + Duration::from_millis(5));
+        assert!(done2.is_some());
+        assert!(!gap2, "must not flag gap while frame 1 is within 60ms grace period");
+        assert_eq!(r.stats.abandoned_frames, 0);
+
+        let nacks = r.pending_nacks(t0 + Duration::from_millis(6));
+        assert_eq!(nacks, vec![(1, vec![1])]);
     }
 }

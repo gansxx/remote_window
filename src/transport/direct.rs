@@ -12,10 +12,10 @@ impl TransportConnector for DirectTcpConnector {
         let endpoint = endpoint.clone();
         Box::pin(async move {
             let addr = match endpoint {
-                Endpoint::DirectUdp { addr } => addr,
+                Endpoint::DirectUdp { addr } | Endpoint::DirectTcp { addr } => addr,
                 Endpoint::Relay { .. } => {
                     return Err(TransportError::InvalidEndpoint(
-                        "DirectTcpConnector requires Endpoint::DirectUdp".into(),
+                        "DirectTcpConnector requires DirectUdp or DirectTcp endpoint".into(),
                     ))
                 }
             };
